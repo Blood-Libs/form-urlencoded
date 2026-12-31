@@ -148,6 +148,27 @@ assert form_urlencoded.utf8_percent_encode("a/b?c=1&d=2+3", form_urlencoded.COMP
   bytes can pass raw byte slices directly to `Serializer.append_pair_bytes`,
   `Serializer.append_key_only_bytes`, `SerializerInto.append_pair`, or `byte_serialize_into`.
 
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `form_urlencoded` 1.2.3 using identical fixtures, identical FNV-1a 64-bit output checksums (`17311816450666469450`), ABBA interleaving, and `5×` liveness gates. Full harness and all 330 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 314-form-urlencoded Benchmark Workload (WHATWG `application/x-www-form-urlencoded` Parsing, Lossy UTF-8 Decoding & Query-String Re-Serialization)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 1.112 ms/call | 2.114 ms/call | **Blood 1.90× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 2140 KiB | 2564 KiB | -17% |
+| **Native ELF binary** (stripped release) | 161.6 KiB | 304.5 KiB | -47% |
+| **Release build time** (cold) | 1.5s | 1.9s | 1.3× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 1.296 ms/call | 2.809 ms/call | **Blood 2.17× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 21.6 KiB / **8.6 KiB** | 25.1 KiB / 10.4 KiB | -18% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 20.5 KiB / **8.9 KiB** | 21.1 KiB / 10.1 KiB | -12% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=20 executed=20 passed=20 failed=0 skipped=0 refused=0` (1.00s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 1.90× faster natively** (`1.112 ms` vs `2.114 ms`) and **Blood is 2.17× faster in WASM32** (-12% `Oz` gz), with `0 unsafe`, `caps: []`, -47% native ELF, and -17% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
+
 ## Credits & License
 
 - Licensed under the **MIT License** (see [`LICENSE`](LICENSE)).
