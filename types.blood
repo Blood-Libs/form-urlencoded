@@ -1,0 +1,213 @@
+/// Core error, pair, span, and zero-copy `CowStr` types for `form_urlencoded`.
+namespace form_urlencoded
+
+// ---------------------------------------------------------------------------
+// Error Type
+// ---------------------------------------------------------------------------
+
+/// Errors returned by zero-allocation buffer encoders/decoders and checked
+/// stateful serializer operations.
+@derive(Copy, Eq)
+pub enum FormError {
+    /// Destination `[u8]` slice lacked space for the encoded or decoded output.
+    BufferTooSmall {
+        pub needed: u64,
+        pub available: u64,
+    },
+    /// Checked `Serializer` method called after the output was already taken.
+    AlreadyFinished,
+}
+
+impl std.Show for FormError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .BufferTooSmall { needed, available } => {
+                s.push("buffer too small (needed ")
+                std.text.push_u64(mut s, needed)
+                s.push(", available ")
+                std.text.push_u64(mut s, available)
+                s.push(")")
+            },
+            .AlreadyFinished => s.push("form_urlencoded serializer already finished"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Copy-on-Write String (`CowStr`) — Zero-Alloc Borrowed Fast Path
+// ---------------------------------------------------------------------------
+
+/// A decoded string that borrows directly from the input `str` whenever no
+/// `+` replacement or `%XX` percent-decoding was needed, and allocates an
+/// owned `str` only when transformation occurred.
+pub enum CowStr {
+    /// Zero-copy slice directly into the source `str`.
+    Borrowed(view str),
+    /// Newly materialized owned string.
+    Owned(str),
+}
+
+/// Borrow the underlying string regardless of whether it is `.Borrowed` or `.Owned`.
+@inline(always)
+pub fn CowStr.as_str(c: CowStr) -> view str from { c } {
+    match c {
+        .Borrowed(v) => v,
+        .Owned(s) => s,
+    }
+}
+
+/// Returns `true` if this `CowStr` borrows directly from the input with zero allocation.
+@inline(always)
+pub fn CowStr.is_borrowed(c: CowStr) -> bool {
+    c is .Borrowed(_)
+}
+
+/// Returns `true` if this `CowStr` holds an owned `str`.
+@inline(always)
+pub fn CowStr.is_owned(c: CowStr) -> bool {
+    c is .Owned(_)
+}
+
+/// Byte length of the string.
+@inline(always)
+pub fn CowStr.len(c: CowStr) -> u64 {
+    c.as_str().len()
+}
+
+/// Returns `true` if the string is empty.
+@inline(always)
+pub fn CowStr.is_empty(c: CowStr) -> bool {
+    c.len() == 0u64
+}
+
+/// Compare the string content against a plain `str`.
+@inline(always)
+pub fn CowStr.eq_str(c: CowStr, other: str) -> bool {
+    std.bytes.eq(c.as_str(), other)
+}
+
+/// Convert into an owned `str` (moves without copying if already `.Owned`).
+@inline(always)
+pub fn CowStr.into_owned(move c: CowStr) -> str {
+    match move c {
+        .Borrowed(v) => v.to_owned(),
+        .Owned(s) => s,
+    }
+}
+
+impl std.Eq for CowStr {
+    @inline(always)
+    fn eq(a: Self, b: Self) -> bool {
+        std.bytes.eq(a.as_str(), b.as_str())
+    }
+}
+
+impl std.Show for CowStr {
+    @inline(always)
+    fn show(x: Self, mut s: str) {
+        s.push(x.as_str())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Decoded Pair Types (`Pair`, `PairView`, `RawPairSpan`, `DecodedLengths`)
+// ---------------------------------------------------------------------------
+
+/// An owned `(key, value)` pair decoded from `application/x-www-form-urlencoded` data.
+@derive(Eq)
+pub struct Pair {
+    pub key: str,
+    pub value: str,
+}
+
+/// Construct an owned [[Pair]].
+@inline(always)
+pub fn Pair.new(move key: str, move value: str) -> Pair {
+    Pair { key: move key, value: move value }
+}
+
+impl std.Show for Pair {
+    fn show(x: Self, mut s: str) {
+        s.push(x.key)
+        s.push("=")
+        s.push(x.value)
+    }
+}
+
+/// A zero-copy-capable `(key, value)` pair yielded by [[ParseStr]].
+/// Each side independently stays `.Borrowed(view str)` when untouched.
+pub struct PairView {
+    pub key: CowStr,
+    pub value: CowStr,
+}
+
+/// Borrow the decoded key as a `view str`.
+@inline(always)
+pub fn PairView.key_str(p: PairView) -> view str from { p } {
+    p.key.as_str()
+}
+
+/// Borrow the decoded value as a `view str`.
+@inline(always)
+pub fn PairView.value_str(p: PairView) -> view str from { p } {
+    p.value.as_str()
+}
+
+/// Returns `true` when both `key` and `value` are zero-copy `.Borrowed` views.
+@inline(always)
+pub fn PairView.is_all_borrowed(p: PairView) -> bool {
+    p.key.is_borrowed() && p.value.is_borrowed()
+}
+
+/// Convert a [[PairView]] into an owned [[Pair]].
+@inline(always)
+pub fn PairView.into_owned(move p: PairView) -> Pair {
+    let PairView { key, value } = move p
+    Pair { key: key.into_owned(), value: value.into_owned() }
+}
+
+impl std.Eq for PairView {
+    @inline(always)
+    fn eq(a: Self, b: Self) -> bool {
+        a.key == b.key && a.value == b.value
+    }
+}
+
+impl std.Show for PairView {
+    fn show(x: Self, mut s: str) {
+        s.push(x.key.as_str())
+        s.push("=")
+        s.push(x.value.as_str())
+    }
+}
+
+/// Raw byte-offset spans of one undecoded `name[=value]` segment in an input buffer.
+/// Copyable, 40 bytes, zero heap allocations.
+@derive(Copy, Eq)
+pub struct RawPairSpan {
+    pub key_start: u64,
+    pub key_end: u64,
+    pub val_start: u64,
+    pub val_end: u64,
+    /// `true` if `=` was present in the segment; `false` for key-only segments (`"foo"`).
+    pub has_eq: bool,
+}
+
+/// Slice the raw undecoded key bytes from `input`.
+@inline(always)
+pub fn RawPairSpan.key_bytes(sp: RawPairSpan, input: [u8]) -> [u8] from { input } {
+    input[sp.key_start..sp.key_end]
+}
+
+/// Slice the raw undecoded value bytes from `input`.
+@inline(always)
+pub fn RawPairSpan.val_bytes(sp: RawPairSpan, input: [u8]) -> [u8] from { input } {
+    input[sp.val_start..sp.val_end]
+}
+
+/// Byte lengths written into caller scratch buffers by zero-allocation `*_into` parsing.
+@derive(Copy, Eq)
+pub struct DecodedLengths {
+    pub key_len: u64,
+    pub value_len: u64,
+}

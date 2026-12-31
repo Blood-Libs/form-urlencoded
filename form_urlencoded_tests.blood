@@ -1,0 +1,650 @@
+/// Comprehensive unit test suite for `form_urlencoded`:
+/// - 100% upstream `form_urlencoded 1.2.3` doc-test & API parity
+/// - WHATWG WPT `urlencoded-parser` edge cases
+/// - Exhaustive 256-byte LUT / SIMD mask / percent-encoding set checks
+/// - Exhaustive Unicode §3.9 Table 3-7 UTF-8 lossy maximal-subpart tests
+/// - SIMD boundary length sweeps `0..=130`
+namespace form_urlencoded
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+priv fn assert_pairs_eq(actual: Vec<Pair>, expected: [Pair]) {
+    assert actual.len() == expected.len()
+    let i: u64 = 0u64
+    while i < actual.len() {
+        assert actual[i] == expected[i]
+        i += 1u64
+    }
+}
+
+priv fn assert_parse_all_apis(input: [u8], expected: [Pair]) fails { FormError } {
+    // 1. parse() -> Parse -> collect()
+    let p1: Parse = parse(input)
+    let got1: Vec<Pair> = p1.collect()
+    assert_pairs_eq(got1, expected)
+
+    // 2. parse().into_owned() -> collect()
+    let p2: ParseIntoOwned = parse(input).into_owned()
+    let got2: Vec<Pair> = p2.collect()
+    assert_pairs_eq(got2, expected)
+
+    // 3. parse_bytes() -> next_into() into stack buffers (zero-alloc)
+    let kbuf: [u8; 512] = [0u8; 512]
+    let vbuf: [u8; 512] = [0u8; 512]
+    let cur: ParseBytes = parse_bytes(input)
+    let idx: u64 = 0u64
+    while parse_next_into(mut cur, input, mut kbuf, mut vbuf)? is .Some(lens) {
+        assert idx < expected.len()
+        assert std.bytes.eq(kbuf[0u64..lens.key_len], expected[idx].key)
+        assert std.bytes.eq(vbuf[0u64..lens.value_len], expected[idx].value)
+        assert std.bytes.is_valid_utf8(kbuf[0u64..lens.key_len])
+        assert std.bytes.is_valid_utf8(vbuf[0u64..lens.value_len])
+        idx += 1u64
+    }
+    assert idx == expected.len()
+
+    // 4. parse_str() when input is valid UTF-8
+    if std.bytes.is_valid_utf8(input) {
+        let s: str = std.text.from_utf8_lossy(input)
+        let ps: ParseStr = parse_str(s)
+        let got4: Vec<Pair> = ps.collect_owned()
+        assert_pairs_eq(got4, expected)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Upstream `form_urlencoded 1.2.3` Doc Tests & Core Parity
+// ---------------------------------------------------------------------------
+
+test "upstream_doc_tests_parse_and_serializer" {
+    // Doc test 1: parse("%23first=%25try%25")
+    assert_parse_all_apis("%23first=%25try%25", [
+        Pair.new("#first", "%try%"),
+    ])?
+
+    // Doc test 2: Serializer example from `Serializer::finish`
+    let ser: Serializer = Serializer.new("")
+    ser.append_pair("foo", "bar & baz")
+    ser.append_pair("saison", "Été+hiver")
+    let encoded: str = ser.finish()
+    assert encoded == "foo=bar+%26+baz&saison=%C3%89t%C3%A9%2Bhiver"
+
+    // Roundtrip parse of serialized doc test
+    assert_parse_all_apis(encoded, [
+        Pair.new("foo", "bar & baz"),
+        Pair.new("saison", "Été+hiver"),
+    ])?
+}
+
+test "wpt_urlencoded_parser_edge_cases" {
+    assert_parse_all_apis("", [])?
+    assert_parse_all_apis("&", [])?
+    assert_parse_all_apis("&&&", [])?
+    assert_parse_all_apis("=", [Pair.new("", "")])?
+    assert_parse_all_apis("==", [Pair.new("", "=")])?
+    assert_parse_all_apis("=&=", [Pair.new("", ""), Pair.new("", "")])?
+    assert_parse_all_apis("=bar", [Pair.new("", "bar")])?
+    assert_parse_all_apis("foo", [Pair.new("foo", "")])?
+    assert_parse_all_apis("foo=", [Pair.new("foo", "")])?
+    assert_parse_all_apis("a=b=c", [Pair.new("a", "b=c")])?
+    assert_parse_all_apis("a==a", [Pair.new("a", "=a")])?
+    assert_parse_all_apis("test", [Pair.new("test", "")])?
+    assert_parse_all_apis("a=b&c=d", [Pair.new("a", "b"), Pair.new("c", "d")])?
+    assert_parse_all_apis("a=b&c=d&", [Pair.new("a", "b"), Pair.new("c", "d")])?
+    assert_parse_all_apis("&&&a=b&&&&c=d&", [Pair.new("a", "b"), Pair.new("c", "d")])?
+    assert_parse_all_apis("a=a&a=b&a=c", [Pair.new("a", "a"), Pair.new("a", "b"), Pair.new("a", "c")])?
+    assert_parse_all_apis("a=a+b+c+d", [Pair.new("a", "a b c d")])?
+    assert_parse_all_apis("a=%2b&b=%2B&c=+", [Pair.new("a", "+"), Pair.new("b", "+"), Pair.new("c", " ")])?
+
+    // Invalid & partial percent escapes stay literal
+    assert_parse_all_apis("%=a", [Pair.new("%", "a")])?
+    assert_parse_all_apis("%a=a", [Pair.new("%a", "a")])?
+    assert_parse_all_apis("%a_=a", [Pair.new("%a_", "a")])?
+    assert_parse_all_apis("%61=a", [Pair.new("a", "a")])?
+    assert_parse_all_apis("%61+%4d%4D=", [Pair.new("a MM", "")])?
+    assert_parse_all_apis("id=0&value=%", [Pair.new("id", "0"), Pair.new("value", "%")])?
+    assert_parse_all_apis("b=%2sf%2a", [Pair.new("b", "%2sf*")])?
+    assert_parse_all_apis("b=%2%2af%2a", [Pair.new("b", "%2*f*")])?
+    assert_parse_all_apis("b=%%2a", [Pair.new("b", "%*")])?
+    assert_parse_all_apis("%=%2&a=%GG&b=%%20&c=%2%20&d=%+0&e=%2+", [
+        Pair.new("%", "%2"),
+        Pair.new("a", "%GG"),
+        Pair.new("b", "% "),
+        Pair.new("c", "%2 "),
+        Pair.new("d", "% 0"),
+        Pair.new("e", "%2 "),
+    ])?
+
+    // WPT BOM & non-ASCII
+    assert_parse_all_apis("\u{FEFF}test=\u{FEFF}", [Pair.new("\u{FEFF}test", "\u{FEFF}")])?
+    assert_parse_all_apis("%EF%BB%BFtest=%EF%BB%BF", [Pair.new("\u{FEFF}test", "\u{FEFF}")])?
+    assert_parse_all_apis("%FE%FF", [Pair.new("\u{FFFD}\u{FFFD}", "")])?
+    assert_parse_all_apis("%FF%FE", [Pair.new("\u{FFFD}\u{FFFD}", "")])?
+    assert_parse_all_apis("†&†=x", [Pair.new("†", ""), Pair.new("†", "x")])?
+    assert_parse_all_apis("%C2", [Pair.new("\u{FFFD}", "")])?
+    assert_parse_all_apis("%C2x", [Pair.new("\u{FFFD}x", "")])?
+    assert_parse_all_apis("_charset_=windows-1252&test=%C2x", [
+        Pair.new("_charset_", "windows-1252"),
+        Pair.new("test", "\u{FFFD}x"),
+    ])?
+}
+
+// ---------------------------------------------------------------------------
+// 2. Borrowed Zero-Copy Fast Path (`ParseStr` / `PairView` / `CowStr`)
+// ---------------------------------------------------------------------------
+
+test "parse_str_borrowed_and_owned_cow_semantics" {
+    let q: str = "plain_key=plain_val&enc_key%20x=hello+world&k_only&pure_utf8=café日本😀&mix=raw_key%26more"
+    let ps: ParseStr = parse_str(q)
+
+    let p0: PairView = ps.next() ?? {
+        assert false
+        return
+    }
+    assert p0.is_all_borrowed()
+    assert p0.key.is_borrowed() && p0.value.is_borrowed()
+    assert p0.key.eq_str("plain_key") && p0.value.eq_str("plain_val")
+
+    let p1: PairView = ps.next() ?? {
+        assert false
+        return
+    }
+    assert !p1.is_all_borrowed()
+    assert p1.key.is_owned() && p1.value.is_owned()
+    assert p1.key_str() == "enc_key x" && p1.value_str() == "hello world"
+
+    let p2: PairView = ps.next() ?? {
+        assert false
+        return
+    }
+    assert p2.is_all_borrowed()
+    assert p2.key_str() == "k_only" && p2.value.is_empty()
+
+    let p3: PairView = ps.next() ?? {
+        assert false
+        return
+    }
+    // Valid raw UTF-8 without '+' or '%' stays zero-copy Borrowed!
+    assert p3.is_all_borrowed()
+    assert p3.key_str() == "pure_utf8" && p3.value_str() == "café日本😀"
+
+    let p4: PairView = ps.next() ?? {
+        assert false
+        return
+    }
+    assert p4.key.is_borrowed() && p4.value.is_owned()
+    assert p4.key_str() == "mix" && p4.value_str() == "raw_key&more"
+
+    assert ps.next() is .None
+}
+
+// ---------------------------------------------------------------------------
+// 3. Exhaustive Unicode §3.9 Table 3-7 UTF-8 Lossy Maximal-Subpart Parity
+// ---------------------------------------------------------------------------
+
+priv fn assert_lossy_exact(raw: [u8], expected: str) {
+    // decode_str_lossy
+    let s1: str = decode_str_lossy(raw)
+    assert s1 == expected
+
+    // decode_lossy_into + decoded_lossy_len
+    let exact_len: u64 = decoded_lossy_len(raw)
+    assert exact_len == expected.len()
+    let buf: [u8; 512] = [0u8; 512]
+    let w: u64 = decode_lossy_into(raw, mut buf) catch {
+        FormError.BufferTooSmall { .. } => {
+            assert false
+            0u64
+        },
+        FormError.AlreadyFinished => {
+            assert false
+            0u64
+        },
+    }
+    assert w == expected.len()
+    assert std.bytes.eq(buf[0u64..w], expected)
+
+    // Exact-size buffer succeeds, 1-byte-smaller fails BufferTooSmall with exact needed
+    if exact_len > 0u64 {
+        let w_exact: u64 = decode_lossy_into(raw, mut buf[0u64..exact_len]) catch {
+            FormError.BufferTooSmall { .. } => {
+                assert false
+                0u64
+            },
+            FormError.AlreadyFinished => {
+                assert false
+                0u64
+            },
+        }
+        assert w_exact == exact_len
+        assert std.bytes.eq(buf[0u64..w_exact], expected)
+
+        let err: Result<u64, FormError> = try decode_lossy_into(raw, mut buf[0u64..exact_len - 1u64])
+        assert err == .Err(.BufferTooSmall { needed: exact_len, available: exact_len - 1u64 })
+    }
+}
+
+test "utf8_lossy_maximal_subpart_table_3_7_exhaustive" {
+    // Overlong 2-byte leads 0xC0, 0xC1 -> 1 U+FFFD per byte
+    assert_lossy_exact("%C0%80", "\u{FFFD}\u{FFFD}")
+    assert_lossy_exact("%C0%AF", "\u{FFFD}\u{FFFD}")
+    assert_lossy_exact("%C1%BF", "\u{FFFD}\u{FFFD}")
+    assert_lossy_exact([0xC0u8, 0x80u8], "\u{FFFD}\u{FFFD}")
+    assert_lossy_exact([0xC1u8, 0xBFu8], "\u{FFFD}\u{FFFD}")
+
+    // Valid 2-byte boundaries: U+0080 (C2 80) and U+07FF (DF BF)
+    assert_lossy_exact("%C2%80", "\u{0080}")
+    assert_lossy_exact("%DF%BF", "\u{07FF}")
+
+    // Overlong 3-byte (E0 80..9F xx) -> 3 U+FFFD
+    assert_lossy_exact("%E0%80%80", "\u{FFFD}\u{FFFD}\u{FFFD}")
+    assert_lossy_exact("%E0%9F%BF", "\u{FFFD}\u{FFFD}\u{FFFD}")
+    assert_lossy_exact([0xE0u8, 0x9Fu8, 0xBFu8], "\u{FFFD}\u{FFFD}\u{FFFD}")
+
+    // Valid 3-byte boundary U+0800 (E0 A0 80)
+    assert_lossy_exact("%E0%A0%80", "\u{0800}")
+
+    // UTF-16 surrogates U+D800..U+DFFF (ED A0..BF xx) -> 3 U+FFFD
+    assert_lossy_exact("%ED%A0%80", "\u{FFFD}\u{FFFD}\u{FFFD}")
+    assert_lossy_exact("%ED%BF%BF", "\u{FFFD}\u{FFFD}\u{FFFD}")
+    assert_lossy_exact([0xEDu8, 0xA0u8, 0x80u8], "\u{FFFD}\u{FFFD}\u{FFFD}")
+
+    // Valid boundaries around surrogates: U+D7FF (ED 9F BF) and U+E000 (EE 80 80)
+    assert_lossy_exact("%ED%9F%BF", "\u{D7FF}")
+    assert_lossy_exact("%EE%80%80", "\u{E000}")
+
+    // Overlong 4-byte (F0 80..8F xx xx) & > U+10FFFF (F4 90..BF xx xx, F5..FF) -> 4 U+FFFD
+    assert_lossy_exact("%F0%80%80%80", "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}")
+    assert_lossy_exact("%F0%8F%BF%BF", "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}")
+    assert_lossy_exact("%F4%90%80%80", "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}")
+    assert_lossy_exact("%F5%80%80%80", "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}")
+    assert_lossy_exact([0xF4u8, 0x90u8, 0x80u8, 0x80u8], "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}")
+
+    // Valid 4-byte boundaries: U+10000 (F0 90 80 80) and U+10FFFF (F4 8F BF BF)
+    assert_lossy_exact("%F0%90%80%80", "\u{10000}")
+    assert_lossy_exact("%F4%8F%BF%BF", "\u{10FFFF}")
+    assert_lossy_exact("%F0%9F%98%80", "😀")
+
+    // Maximal subparts of truncated 2/3/4-byte sequences -> ONE U+FFFD per valid prefix!
+    assert_lossy_exact("%C2", "\u{FFFD}")
+    assert_lossy_exact("%E0%A0", "\u{FFFD}")
+    assert_lossy_exact("%E0%A0A", "\u{FFFD}A")
+    assert_lossy_exact([0xE0u8, 0xA0u8, 0x41u8], "\u{FFFD}A")
+    assert_lossy_exact("%F0%90", "\u{FFFD}")
+    assert_lossy_exact("%F0%90%80", "\u{FFFD}")
+    assert_lossy_exact("%F0%90%80A", "\u{FFFD}A")
+    assert_lossy_exact([0xF0u8, 0x90u8, 0x80u8, 0x41u8], "\u{FFFD}A")
+    assert_lossy_exact("%F4%8F%BF", "\u{FFFD}")
+    assert_lossy_exact([0xF4u8, 0x8Fu8, 0xBFu8], "\u{FFFD}")
+
+    // Truncated prefix immediately followed by valid multi-byte scalar
+    assert_lossy_exact("%C2%C2%A0", "\u{FFFD}\u{00A0}")
+    assert_lossy_exact("%F0%90%C2%A0", "\u{FFFD}\u{00A0}")
+    assert_lossy_exact("%E0%A0%E0%A0%80", "\u{FFFD}\u{0800}")
+
+    // Mixed raw byte + percent-encoded continuation forming valid & invalid UTF-8
+    assert_lossy_exact([0xC3u8, 0x25u8, 0x41u8, 0x39u8], "é")
+    assert_lossy_exact([0xF0u8, 0x25u8, 0x39u8, 0x30u8, 0x25u8, 0x38u8, 0x30u8], "\u{FFFD}")
+
+    // Every single non-ASCII byte 0x80..=0xFF alone -> 1 U+FFFD
+    let b: u64 = 0x80u64
+    while b <= 0xFFu64 {
+        let single: [u8; 1] = [b.to_u8()]
+        assert_lossy_exact(single, "\u{FFFD}")
+        b += 1u64
+    }
+}
+
+test "utf8_lossy_long_simd_prefix_with_malformed_tail" {
+    // 70 bytes ASCII + valid emoji + malformed bytes + '+' spaces + trailing ASCII
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..70 {
+        b.push_byte((97u64 + (i % 26u64)).to_u8())
+    }
+    b.push_str("+😀+")
+    b.push_byte(0xE0u8)
+    b.push_byte(0xA0u8) // truncated 3-byte -> 1 U+FFFD
+    b.push_str("ok")
+    b.push_byte(0xFFu8) // 1 U+FFFD
+    b.push_str("+%F0%90%80end") // truncated 4-byte -> 1 U+FFFD + "end"
+
+    let exp: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..70 {
+        exp.push_byte((97u64 + (i % 26u64)).to_u8())
+    }
+    exp.push_str(" 😀 \u{FFFD}ok\u{FFFD} \u{FFFD}end")
+    assert_lossy_exact(b.view_of(), exp.into_str_lossy())
+}
+
+// ---------------------------------------------------------------------------
+// 4. Exhaustive 256-Byte Byte-Serializer, Lookup Tables & SIMD Mask Parity
+// ---------------------------------------------------------------------------
+
+test "byte_serialize_all_256_bytes_exact" {
+    let hex: [u8; 16] = [
+        48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+        56u8, 57u8, 65u8, 66u8, 67u8, 68u8, 69u8, 70u8,
+    ]
+    let all_raw: [u8; 256] = [0u8; 256]
+    let exp_all: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    for i in 0..256 {
+        let b: u8 = i.to_u8()
+        all_raw[i] = b
+        let unchanged: bool = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 42u8 || b == 45u8 || b == 46u8 || b == 95u8
+        assert is_form_unchanged(b) == unchanged
+
+        // Verify percent_encode_byte and HEX_UPPER_PAIR for every byte 0..=255
+        let pe: view str = percent_encode_byte(b)
+        assert pe.len() == 3u64
+        let peb: [u8] = pe
+        assert peb[0u64] == 37u8
+        assert peb[1u64] == hex[(i >> 4u64) & 15u64]
+        assert peb[2u64] == hex[i & 15u64]
+        assert HEX_UPPER_PAIR[i * 2u64] == peb[1u64]
+        assert HEX_UPPER_PAIR[i * 2u64 + 1u64] == peb[2u64]
+
+        // Verify single-byte serialization
+        let one: [u8; 1] = [b]
+        let s: str = byte_serialize_to_str(one)
+        if unchanged {
+            assert s.len() == 1u64 && s.byte(0u64) == b
+            exp_all.push_byte(b)
+        } else if b == 32u8 {
+            assert s == "+"
+            exp_all.push_byte(43u8)
+        } else {
+            assert std.bytes.eq(s, pe)
+            exp_all.push_str(pe)
+        }
+    }
+
+    // Verify all 256 bytes serialized together (hits u8x32 SIMD path!)
+    let expected: str = exp_all.into_str_lossy()
+    assert byte_serialize_len(all_raw) == expected.len()
+    assert byte_serialize_to_str(all_raw) == expected
+
+    let dst: [u8; 800] = [0u8; 800]
+    let w: u64 = byte_serialize_into(all_raw, mut dst) catch {
+        FormError.BufferTooSmall { .. } => {
+            assert false
+            0u64
+        },
+        FormError.AlreadyFinished => {
+            assert false
+            0u64
+        },
+    }
+    assert w == expected.len()
+    assert std.bytes.eq(dst[0u64..w], expected)
+
+    // Verify exact BufferTooSmall
+    let short_res: Result<u64, FormError> = try byte_serialize_into(all_raw, mut dst[0u64..w - 1u64])
+    assert short_res == .Err(.BufferTooSmall { needed: w, available: w - 1u64 })
+}
+
+test "byte_serialize_iterators_and_size_hint" {
+    let input: str = "foo bar&baz*-.~_09AZaz"
+    let it: ByteSerialize = byte_serialize(input)
+    assert it.size_hint() == (1u64, input.len())
+
+    let chunks: Vec<str> = []
+    while it.next() is .Some(c) {
+        chunks.push(move c)
+    }
+    assert it.size_hint() == (0u64, 0u64)
+    assert chunks.len() == 7u64
+    assert chunks[0u64] == "foo"
+    assert chunks[1u64] == "+"
+    assert chunks[2u64] == "bar"
+    assert chunks[3u64] == "%26"
+    assert chunks[4u64] == "baz*-."
+    assert chunks[5u64] == "%7E"
+    assert chunks[6u64] == "_09AZaz"
+
+    // ByteSerialize.next_bytes & ByteSerializeStr.next must yield identical chunks
+    let it_b: ByteSerialize = byte_serialize(input)
+    let it_s: ByteSerializeStr = byte_serialize_str(input)
+    let idx: u64 = 0u64
+    while it_b.next_bytes() is .Some(cb) {
+        let cs: view str = it_s.next() ?? {
+            assert false
+            ""
+        }
+        assert std.bytes.eq(cb, chunks[idx])
+        assert std.bytes.eq(cs, chunks[idx])
+        idx += 1u64
+    }
+    assert idx == chunks.len()
+    assert it_s.next() is .None
+}
+
+// ---------------------------------------------------------------------------
+// 5. `Serializer` & `SerializerInto` Parity (`for_suffix`, `clear`, etc.)
+// ---------------------------------------------------------------------------
+
+test "serializer_for_suffix_clear_extend_and_checked_finish" {
+    // 1. for_suffix with URL prefix ending in '?'
+    let url: str = "https://example.com/search?"
+    let s: Serializer = Serializer.for_suffix(url, url.len())
+    assert s.start_position() == url.len()
+    s.append_pair("q", "rust & blood")
+    s.append_pair("page", "2")
+    s.append_key_only("debug")
+    assert std.bytes.eq(s.as_bytes(), "https://example.com/search?q=rust+%26+blood&page=2&debug")
+
+    // clear() truncates back to start_position, preserving prefix!
+    s.clear()
+    assert std.bytes.eq(s.as_bytes(), "https://example.com/search?")
+    s.append_key_only("only")
+    assert s.finish() == "https://example.com/search?only"
+
+    // 2. for_suffix with existing params after start_position
+    let s2: Serializer = Serializer.for_suffix("https://example.com/?a=1", 21u64)
+    s2.append_pair("b", "2")
+    assert std.bytes.eq(s2.as_bytes(), "https://example.com/?a=1&b=2")
+    s2.clear()
+    s2.append_pair("c", "3")
+    assert s2.finish() == "https://example.com/?c=3"
+
+    // 3. start_position > prefix.len() clamps to prefix.len()
+    let s3: Serializer = Serializer.for_suffix("prefix?", 999u64)
+    assert s3.start_position() == 7u64
+    s3.append_pair("k", "v")
+    assert s3.finish() == "prefix?k=v"
+
+    // 4. Non-empty Serializer.new("a=1") appends '&' before next pair
+    let s4: Serializer = Serializer.new("a=1")
+    s4.append_pair("b", "2")
+    assert s4.finish() == "a=1&b=2"
+
+    // 5. extend_pairs & extend_keys_only
+    let s5: Serializer = Serializer.with_capacity(64u64)
+    let ps: [Pair; 2] = [Pair.new("x", "1 2"), Pair.new("y", "a/b")]
+    s5.extend_pairs(ps)
+    let ks: [str; 2] = ["flag1", "flag 2"]
+    s5.extend_keys_only(ks)
+    let res5: str = s5.finish_checked() catch {
+        FormError.AlreadyFinished => {
+            assert false
+            ""
+        },
+        FormError.BufferTooSmall { .. } => {
+            assert false
+            ""
+        },
+    }
+    assert res5 == "x=1+2&y=a%2Fb&flag1&flag+2"
+    let double_fin: Result<str, FormError> = try s5.finish_checked()
+    assert double_fin == .Err(.AlreadyFinished)
+
+    // 6. Empty key-only followed by pair matches upstream exactly
+    let s6: Serializer = Serializer.empty()
+    s6.append_key_only("")
+    assert s6.is_empty()
+    s6.append_pair("a", "1")
+    assert s6.finish() == "a=1"
+
+    // 7. Empty key & value pair
+    let s7: Serializer = Serializer.empty()
+    s7.append_pair("", "")
+    s7.append_pair("", "")
+    assert s7.finish() == "=&="
+}
+
+test "serializer_into_suffix_and_atomic_buffer_too_small" {
+    let buf: [u8; 64] = [0u8; 64]
+    let prefix: str = "https://x.io/?"
+    copy_bytes(prefix, 0u64, mut buf, 0u64, prefix.len())
+
+    let si: SerializerInto = SerializerInto.for_suffix(prefix.len(), prefix.len())
+    si.append_pair_str(mut buf, "foo", "bar & baz")?
+    si.append_key_only_str(mut buf, "flag")?
+    assert std.bytes.eq(buf[0u64..si.len()], "https://x.io/?foo=bar+%26+baz&flag")
+    assert si.written_len() == 20u64
+
+    // Atomic failure when buffer is too small: si.len() must remain unchanged!
+    let prev_len: u64 = si.len()
+    let fail_res: Result<(), FormError> = try si.append_pair_str(mut buf[0u64..prev_len + 5u64], "longkey", "longvalue")
+    assert fail_res == .Err(.BufferTooSmall { needed: prev_len + 1u64 + 7u64 + 1u64 + 9u64, available: prev_len + 5u64 })
+    assert si.len() == prev_len
+
+    // clear() resets to prefix length
+    si.clear()
+    assert si.len() == prefix.len()
+    assert si.written_len() == 0u64
+    si.append_pair_str(mut buf, "z", "9")?
+    assert std.bytes.eq(buf[0u64..si.len()], "https://x.io/?z=9")
+}
+
+// ---------------------------------------------------------------------------
+// 6. WHATWG Percent-Encoding Sets (`percent.blood`) Exhaustive Parity
+// ---------------------------------------------------------------------------
+
+priv fn assert_set_exact(set: AsciiSet, extra_encoded: str) {
+    for i in 0..256 {
+        let b: u8 = i.to_u8()
+        let expected: bool = if b < 0x20u8 || b >= 0x7Fu8 {
+            true
+        } else {
+            let bs: [u8] = extra_encoded
+            let found: bool = false
+            let k: u64 = 0u64
+            while k < bs.len() {
+                if bs[k] == b {
+                    found = true
+                    break
+                }
+                k += 1u64
+            }
+            found
+        }
+        assert set.should_percent_encode(b) == expected
+    }
+}
+
+test "whatwg_percent_encode_sets_256_byte_exact" {
+    assert_set_exact(CONTROLS, "")
+    assert_set_exact(FRAGMENT, " \"<>`")
+    assert_set_exact(QUERY, " \"#<>")
+    assert_set_exact(SPECIAL_QUERY, " \"#<>'")
+    assert_set_exact(PATH, " \"#<>?`{}")
+    assert_set_exact(USERINFO, " \"#<>?`{}/:;=@[\\]^|")
+    assert_set_exact(COMPONENT, " \"#<>?`{}/:;=@[\\]^|$%&+,")
+    assert_set_exact(NON_ALPHANUMERIC, " !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
+    assert_set_exact(RFC3986_UNRESERVED_COMPLEMENT, " !\"#$%&'()*+,/:;<=>?@[\\]^`{|}")
+
+    // Custom add / remove / union
+    let custom: AsciiSet = CONTROLS.add(0x20u8).add(0x25u8).remove(0x09u8)
+    assert custom.should_percent_encode(0x20u8)
+    assert custom.should_percent_encode(0x25u8)
+    assert !custom.should_percent_encode(0x09u8)
+    assert custom.should_percent_encode(0x80u8)
+    assert FRAGMENT.union(QUERY) == CONTROLS.add(0x20u8).add(0x22u8).add(0x23u8).add(0x3Cu8).add(0x3Eu8).add(0x60u8)
+}
+
+test "percent_encode_and_decode_roundtrip_and_edge_cases" {
+    assert utf8_percent_encode("foo bar?", FRAGMENT) == "foo%20bar?"
+    assert utf8_percent_encode("foo bar?", PATH) == "foo%20bar%3F"
+    assert utf8_percent_encode("a/b?c=1&d=2+3", COMPONENT) == "a%2Fb%3Fc%3D1%26d%3D2%2B3"
+    assert utf8_percent_encode("hello_world-1.2~", RFC3986_UNRESERVED_COMPLEMENT) == "hello_world-1.2~"
+    assert utf8_percent_encode("hello_world-1.2~", NON_ALPHANUMERIC) == "hello%5Fworld%2D1%2E2%7E"
+    assert utf8_percent_encode("café 😀", QUERY) == "caf%C3%A9%20%F0%9F%98%80"
+
+    // percent_decode does NOT replace '+' with ' '
+    let d1: Vec<u8> = percent_decode("a+b%20c%2Bd%%20%2%GG")
+    assert std.bytes.eq(d1.view_of(), "a+b c+d% %2%GG")
+    assert percent_decode_utf8("caf%C3%A9+1")? == "café+1"
+    assert percent_decode_utf8_lossy("x+%FF+%E0%A0") == "x+\u{FFFD}+\u{FFFD}"
+    assert (try percent_decode_utf8("%FF")) is .Err(_)
+}
+
+// ---------------------------------------------------------------------------
+// 7. SIMD Boundary Length Sweep (`0..=130`)
+// ---------------------------------------------------------------------------
+
+test "simd_boundary_lengths_0_to_130_encode_and_decode" {
+    let enc_buf: [u8; 512] = [0u8; 512]
+    let dec_buf: [u8; 512] = [0u8; 512]
+    let raw_arr: [u8; 130] = [0u8; 130]
+    let plus_arr: [u8; 130] = [0u8; 130]
+
+    for len in 0..=130 {
+        // 1. All-unchanged ASCII run of length `len`
+        for j in 0..len {
+            raw_arr[j] = (97u64 + (j % 26u64)).to_u8()
+            plus_arr[j] = if (j % 7u64) == 3u64 { 43u8 } else { raw_arr[j] }
+        }
+        let w1: u64 = byte_serialize_into(raw_arr[0u64..len], mut enc_buf)?
+        assert w1 == len && std.bytes.eq(enc_buf[0u64..w1], raw_arr[0u64..len])
+        let d1: u64 = decode_lossy_into(enc_buf[0u64..w1], mut dec_buf)?
+        assert d1 == len && std.bytes.eq(dec_buf[0u64..d1], raw_arr[0u64..len])
+
+        // 2. Pure ASCII with '+' spaces at every SIMD offset
+        let d2: u64 = decode_lossy_into(plus_arr[0u64..len], mut dec_buf)?
+        assert d2 == len
+        for j in 0..len {
+            let exp_b: u8 = if (j % 7u64) == 3u64 { 32u8 } else { raw_arr[j] }
+            assert dec_buf[j] == exp_b
+        }
+
+        // 3. Special byte right at the last position `len - 1` (exercises SIMD tail & trailing_zeros)
+        if len > 0u64 {
+            let saved: u8 = raw_arr[len - 1u64]
+            raw_arr[len - 1u64] = 0x26u8 // '&' -> "%26"
+            let w3: u64 = byte_serialize_into(raw_arr[0u64..len], mut enc_buf)?
+            assert w3 == len + 2u64
+            let d3: u64 = decode_lossy_into(enc_buf[0u64..w3], mut dec_buf)?
+            assert d3 == len && std.bytes.eq(dec_buf[0u64..d3], raw_arr[0u64..len])
+
+            // percent_encode_into + percent_decode_into at length `len`
+            let wp: u64 = percent_encode_into(raw_arr[0u64..len], COMPONENT, mut enc_buf)?
+            assert wp == len + 2u64
+            let dp: u64 = percent_decode_into(enc_buf[0u64..wp], mut dec_buf)?
+            assert dp == len && std.bytes.eq(dec_buf[0u64..dp], raw_arr[0u64..len])
+            raw_arr[len - 1u64] = saved
+        }
+    }
+}
+
+test "parse_into_callback_and_replace_plus" {
+    let q: str = "k1=hello+world&k2=%C3%A9&k3"
+    let kbuf: [u8; 64] = [0u8; 64]
+    let vbuf: [u8; 64] = [0u8; 64]
+    let count: u64 = 0u64
+    let total_bytes: u64 = 0u64
+    parse_into(q, mut kbuf, mut vbuf) { k, v =>
+        count += 1u64
+        total_bytes += k.len() + v.len()
+    }?
+    assert count == 3u64
+    assert total_bytes == 2u64 + 11u64 + 2u64 + 2u64 + 2u64 + 0u64
+
+    let rp: Vec<u8> = replace_plus("a+b+c+defghijklmnopqrstuvwxyz+0123456789+end")
+    assert std.bytes.eq(rp.view_of(), "a b c defghijklmnopqrstuvwxyz 0123456789 end")
+}

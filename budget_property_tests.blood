@@ -1,0 +1,331 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs for every hot path
+/// (`parse_next_into`, `decode_lossy_into`, `parse_str` borrowed fast path,
+/// `byte_serialize_into`, `SerializerInto`, `percent_encode_into`, `percent_decode_into`),
+/// plus `std.Tape` property roundtrip and zero-trap fuzz suites.
+namespace form_urlencoded
+
+// ---------------------------------------------------------------------------
+// 1. `@budget(max_heap_allocs: 0)` Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_parse_and_decode(input: [u8]) -> u64 fails { FormError } {
+    let kbuf: [u8; 256] = [0u8; 256]
+    let vbuf: [u8; 256] = [0u8; 256]
+    let cur: ParseBytes = parse_bytes(input)
+    let pairs: u64 = 0u64
+    let total: u64 = 0u64
+
+    while parse_next_into(mut cur, input, mut kbuf, mut vbuf)? is .Some(lens) {
+        assert std.bytes.is_valid_utf8(kbuf[0u64..lens.key_len])
+        assert std.bytes.is_valid_utf8(vbuf[0u64..lens.value_len])
+        pairs += 1u64
+        total += lens.key_len + lens.value_len
+    }
+    assert pairs == 6u64
+
+    // Also prove BufferTooSmall error path allocates 0 bytes (even on lossy UTF-8 expansion)
+    let tiny: [u8; 2] = [0u8; 2]
+    let bad: [u8; 2] = [0xFFu8, 0xFEu8]
+    let e: Result<u64, FormError> = try decode_lossy_into(bad, mut tiny)
+    assert e == .Err(.BufferTooSmall { needed: 6u64, available: 2u64 })
+
+    // Direct decode_utf8_lossy_into & replace_plus_into: 0 allocs
+    let u_len: u64 = decode_utf8_lossy_into(bad, mut kbuf)?
+    assert u_len == 6u64
+    let r_len: u64 = replace_plus_into("hello+world+from+simd+32+byte+block+zero+alloc+test", mut vbuf)?
+    assert r_len == 51u64 && vbuf[5u64] == 0x20u8
+
+    total + u_len + r_len
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_parse_str_borrowed(input: str) -> u64 {
+    let ps: ParseStr = parse_str(input)
+    let count: u64 = 0u64
+    let total: u64 = 0u64
+    while ps.next() is .Some(pv) {
+        assert pv.is_all_borrowed()
+        count += 1u64
+        total += pv.key_str().len() + pv.value_str().len()
+    }
+    assert count == 3u64
+    total
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_encode_and_serializer_into() -> u64 fails { FormError } {
+    let out: [u8; 512] = [0u8; 512]
+
+    // 1. byte_serialize_into (long unreserved SIMD run + spaces + UTF-8 + symbols)
+    let msg: str = "abcdefghijklmnopqrstuvwxyz0123456789_-. hello & world! café 日本 😀"
+    let n1: u64 = byte_serialize_into(msg, mut out)?
+    assert n1 == byte_serialize_len(msg)
+
+    // 2. SerializerInto (prefix + multiple pairs + key_only + clear + BufferTooSmall)
+    let prefix: str = "https://api.example.com/v1/items?"
+    copy_bytes(prefix, 0u64, mut out, 0u64, prefix.len())
+    let si: SerializerInto = SerializerInto.for_suffix(prefix.len(), prefix.len())
+    si.append_pair_str(mut out, "utm_campaign", "summer sale 2026 & flash deals")?
+    si.append_pair_str(mut out, "q", "wireless+headphones/pro 100%")?
+    si.append_key_only_str(mut out, "verified")?
+    let n2: u64 = si.len()
+
+    let e: Result<(), FormError> = try si.append_pair_str(mut out[0u64..n2 + 3u64], "too", "long")
+    assert e == .Err(.BufferTooSmall { needed: n2 + 1u64 + 3u64 + 1u64 + 4u64, available: n2 + 3u64 })
+    assert si.len() == n2
+
+    // 3. ByteSerialize.next_bytes & ByteSerializeStr.next: 0 allocs
+    let it_s: ByteSerializeStr = byte_serialize_str(msg)
+    let chunk_bytes: u64 = 0u64
+    while it_s.next() is .Some(seg) {
+        chunk_bytes += seg.len()
+    }
+    assert chunk_bytes == n1
+
+    let it_b: ByteSerialize = byte_serialize(msg)
+    let b_bytes: u64 = 0u64
+    while it_b.next_bytes() is .Some(seg) {
+        b_bytes += seg.len()
+    }
+    assert b_bytes == n1
+
+    n1 + n2 + chunk_bytes
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_percent_encode_and_decode() -> u64 fails { FormError } {
+    let raw: str = "https://user:p@ss@host.example.com/a/b c/café?x=1&y=2+3#frag<tag> `backtick`"
+    let enc: [u8; 512] = [0u8; 512]
+    let dec: [u8; 512] = [0u8; 512]
+
+    let n1: u64 = percent_encode_into(raw, CONTROLS, mut enc)?
+    let d1: u64 = percent_decode_into(enc[0u64..n1], mut dec)?
+    assert d1 == raw.len() && std.bytes.eq(dec[0u64..d1], raw)
+
+    let n2: u64 = percent_encode_into(raw, FRAGMENT, mut enc)?
+    let d2: u64 = percent_decode_into(enc[0u64..n2], mut dec)?
+    assert d2 == raw.len() && std.bytes.eq(dec[0u64..d2], raw)
+
+    let n3: u64 = percent_encode_into(raw, QUERY, mut enc)?
+    let d3: u64 = percent_decode_into(enc[0u64..n3], mut dec)?
+    assert d3 == raw.len() && std.bytes.eq(dec[0u64..d3], raw)
+
+    let n4: u64 = percent_encode_into(raw, PATH, mut enc)?
+    let d4: u64 = percent_decode_into(enc[0u64..n4], mut dec)?
+    assert d4 == raw.len() && std.bytes.eq(dec[0u64..d4], raw)
+
+    let n5: u64 = percent_encode_into(raw, USERINFO, mut enc)?
+    let d5: u64 = percent_decode_into(enc[0u64..n5], mut dec)?
+    assert d5 == raw.len() && std.bytes.eq(dec[0u64..d5], raw)
+
+    let n6: u64 = percent_encode_into(raw, COMPONENT, mut enc)?
+    let d6: u64 = percent_decode_into(enc[0u64..n6], mut dec)?
+    assert d6 == raw.len() && std.bytes.eq(dec[0u64..d6], raw)
+
+    let n7: u64 = percent_encode_into(raw, NON_ALPHANUMERIC, mut enc)?
+    let d7: u64 = percent_decode_into(enc[0u64..n7], mut dec)?
+    assert d7 == raw.len() && std.bytes.eq(dec[0u64..d7], raw)
+
+    // BufferTooSmall error path: 0 allocs
+    let err: Result<u64, FormError> = try percent_encode_into(raw, NON_ALPHANUMERIC, mut enc[0u64..10u64])
+    assert err == .Err(.BufferTooSmall { needed: n7, available: 10u64 })
+
+    n1 + n2 + n3 + n4 + n5 + n6 + n7
+}
+
+test "budget_zero_alloc_parse_and_decode" {
+    let sample: str = "utm_source=google_ads_search_campaign_2026&q=wireless+noise+cancelling+headphones+%26+cases&lang=%C3%89t%C3%A9%2B%E6%97%A5%E6%9C%AC%F0%9F%98%80&bad=%FF%E0%A0x&flag_only&=empty_key"
+    assert proof_zero_alloc_parse_and_decode(sample)? > 100u64
+}
+
+test "budget_zero_alloc_parse_str_borrowed" {
+    let sample: str = "long_unencoded_parameter_key_1=long_unencoded_parameter_value_exceeding_32_bytes_cleanly&second_key=café_日本語_😀_valid_utf8_without_escapes&flag_no_value"
+    assert proof_zero_alloc_parse_str_borrowed(sample) > 100u64
+}
+
+test "budget_zero_alloc_encode_and_serializer_into" {
+    assert proof_zero_alloc_encode_and_serializer_into()? > 200u64
+}
+
+test "budget_zero_alloc_percent_encode_and_decode" {
+    assert proof_zero_alloc_percent_encode_and_decode()? > 500u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. `std.Tape` Property & Zero-Trap Fuzz Tests
+// ---------------------------------------------------------------------------
+
+priv fn tape_utf8_str(mut t: std.Tape, max_items: u64) -> str {
+    let n: u64 = t.pick(max_items + 1u64)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n * 2u64)
+    let i: u64 = 0u64
+    while i < n {
+        let kind: u64 = t.pick(10u64)
+        if kind < 5u64 {
+            // Unchanged ASCII
+            let c: u8 = (97u64 + t.pick(26u64)).to_u8()
+            b.push_byte(c)
+        } else if kind == 5u64 {
+            b.push_byte(0x20u8) // ' '
+        } else if kind == 6u64 {
+            // Tricky form/URL delimiters
+            let delims: [u8; 10] = [0x26u8, 0x3Du8, 0x2Bu8, 0x25u8, 0x2Fu8, 0x3Fu8, 0x23u8, 0x7Eu8, 0x2Au8, 0x00u8]
+            b.push_byte(delims[t.pick(10u64)])
+        } else if kind == 7u64 {
+            b.push_str("é")
+        } else if kind == 8u64 {
+            b.push_str("日")
+        } else {
+            b.push_str("😀")
+        }
+        i += 1u64
+    }
+    b.into_str_lossy()
+}
+
+priv fn tape_hostile_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let v: Vec<u8> = Vec.with_capacity(n)
+    let pool: [u8; 28] = [
+        0x26u8, 0x3Du8, 0x2Bu8, 0x25u8, 0x20u8, // '&', '=', '+', '%', ' '
+        0x30u8, 0x39u8, 0x41u8, 0x46u8, 0x61u8, 0x66u8, 0x47u8, // hex + 'G'
+        0x7Eu8, 0x2Au8, 0x00u8, 0x7Fu8, // '~', '*', NUL, DEL
+        0x80u8, 0x90u8, 0xA0u8, 0xBFu8, // UTF-8 continuations
+        0xC0u8, 0xC2u8, 0xE0u8, 0xEDu8, 0xF0u8, 0xF4u8, 0xF5u8, 0xFFu8, // UTF-8 leads/invalid
+    ]
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = if t.pick(4u64) == 0u64 {
+            t.pick(256u64).to_u8()
+        } else {
+            pool[t.pick(28u64)]
+        }
+        v.push(b)
+        i += 1u64
+    }
+    v
+}
+
+test "property_serializer_and_parser_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let count: u64 = t.pick(12u64)
+    let orig: Vec<Pair> = Vec.with_capacity(count)
+    let ser: Serializer = Serializer.empty()
+    let si: SerializerInto = SerializerInto.new()
+    let sbuf: [u8; 4096] = [0u8; 4096]
+
+    let i: u64 = 0u64
+    while i < count {
+        let k: str = tape_utf8_str(mut t, 40u64)
+        let v: str = tape_utf8_str(mut t, 40u64)
+        ser.append_pair(k, v)
+        si.append_pair_str(mut sbuf, k, v)?
+        orig.push(Pair.new(move k, move v))
+        i += 1u64
+    }
+
+    let wire: str = ser.finish()
+    assert std.bytes.eq(wire, sbuf[0u64..si.len()])
+
+    // Parse back via Parse, ParseStr, and zero-alloc ParseBytes.next_into
+    let p1: Parse = parse(wire)
+    let got1: Vec<Pair> = p1.collect()
+    assert got1.len() == orig.len()
+    let ps: ParseStr = parse_str(wire)
+    let got2: Vec<Pair> = ps.collect_owned()
+    assert got2.len() == orig.len()
+
+    let kbuf: [u8; 512] = [0u8; 512]
+    let vbuf: [u8; 512] = [0u8; 512]
+    let cur: ParseBytes = parse_bytes(wire)
+    let j: u64 = 0u64
+    while j < orig.len() {
+        assert got1[j] == orig[j]
+        assert got2[j] == orig[j]
+        let lens: DecodedLengths = cur.next_into(wire, mut kbuf, mut vbuf)? ?? {
+            assert false
+            DecodedLengths { key_len: 0u64, value_len: 0u64 }
+        }
+        assert std.bytes.eq(kbuf[0u64..lens.key_len], orig[j].key)
+        assert std.bytes.eq(vbuf[0u64..lens.value_len], orig[j].value)
+        j += 1u64
+    }
+    assert cur.next_into(wire, mut kbuf, mut vbuf)? is .None
+}
+
+test "property_percent_and_byte_serialize_simd_parity" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let raw: Vec<u8> = tape_hostile_bytes(mut t, 140u64)
+    let sl: [u8] = raw.view_of()
+
+    // byte_serialize_into == byte_serialize_to_str == ByteSerialize.collect_str
+    let enc_buf: [u8; 512] = [0u8; 512]
+    let dec_buf: [u8; 512] = [0u8; 512]
+    let w: u64 = byte_serialize_into(sl, mut enc_buf)?
+    assert w == byte_serialize_len(sl)
+    let s: str = byte_serialize_to_str(sl)
+    assert std.bytes.eq(s, enc_buf[0u64..w])
+    let it: ByteSerialize = byte_serialize(sl)
+    assert it.collect_str() == s
+
+    // percent_encode_into == percent_encode == percent_encode_len across all 9 sets,
+    // and exact binary roundtrip whenever '%' is in the encode set (COMPONENT, NON_ALPHANUMERIC,
+    // RFC3986_UNRESERVED_COMPLEMENT, or `set.add(0x25u8)`).
+    let sets: [AsciiSet; 9] = [
+        CONTROLS, FRAGMENT, QUERY, SPECIAL_QUERY,
+        PATH, USERINFO, COMPONENT, NON_ALPHANUMERIC,
+        RFC3986_UNRESERVED_COMPLEMENT,
+    ]
+    let set: AsciiSet = sets[t.pick(9u64)]
+    let wp: u64 = percent_encode_into(sl, set, mut enc_buf)?
+    assert wp == percent_encode_len(sl, set)
+    assert std.bytes.eq(percent_encode(sl, set), enc_buf[0u64..wp])
+    let dp_raw: u64 = percent_decode_into(enc_buf[0u64..wp], mut dec_buf)?
+    assert dp_raw == percent_decode_len(enc_buf[0u64..wp])
+    assert std.bytes.eq(dec_buf[0u64..dp_raw], percent_decode(enc_buf[0u64..wp]).view_of())
+    if set.should_percent_encode(0x25u8) {
+        assert dp_raw == sl.len() && std.bytes.eq(dec_buf[0u64..dp_raw], sl)
+    } else {
+        let rt_set: AsciiSet = set.add(0x25u8)
+        let wr: u64 = percent_encode_into(sl, rt_set, mut enc_buf)?
+        let dr: u64 = percent_decode_into(enc_buf[0u64..wr], mut dec_buf)?
+        assert dr == sl.len() && std.bytes.eq(dec_buf[0u64..dr], sl)
+    }
+}
+
+test "fuzz_arbitrary_hostile_bytes_zero_traps_and_lossy_parity" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let raw: Vec<u8> = tape_hostile_bytes(mut t, 160u64)
+    let sl: [u8] = raw.view_of()
+
+    // 1. Direct component decode parity: decode_lossy_into == decode_str_lossy == decoded_lossy_len
+    let buf: [u8; 600] = [0u8; 600]
+    let w: u64 = decode_lossy_into(sl, mut buf)?
+    assert w == decoded_lossy_len(sl)
+    assert std.bytes.is_valid_utf8(buf[0u64..w])
+    let owned: str = decode_str_lossy(sl)
+    assert std.bytes.eq(buf[0u64..w], owned)
+
+    // 2. Direct decode_utf8_lossy_into == std.text.from_utf8_lossy
+    let u: u64 = decode_utf8_lossy_into(sl, mut buf)?
+    assert std.bytes.is_valid_utf8(buf[0u64..u])
+    assert std.bytes.eq(buf[0u64..u], std.text.from_utf8_lossy(sl))
+
+    // 3. Full query-string parse parity: Parse == ParseBytes.next_into
+    let p: Parse = parse(sl)
+    let pairs: Vec<Pair> = p.collect()
+    let kbuf: [u8; 600] = [0u8; 600]
+    let vbuf: [u8; 600] = [0u8; 600]
+    let cur: ParseBytes = parse_bytes(sl)
+    let idx: u64 = 0u64
+    while cur.next_into(sl, mut kbuf, mut vbuf)? is .Some(lens) {
+        assert idx < pairs.len()
+        assert std.bytes.is_valid_utf8(kbuf[0u64..lens.key_len])
+        assert std.bytes.is_valid_utf8(vbuf[0u64..lens.value_len])
+        assert std.bytes.eq(kbuf[0u64..lens.key_len], pairs[idx].key)
+        assert std.bytes.eq(vbuf[0u64..lens.value_len], pairs[idx].value)
+        idx += 1u64
+    }
+    assert idx == pairs.len()
+}

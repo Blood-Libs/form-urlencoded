@@ -1,0 +1,486 @@
+/// WHATWG URL Standard §1.3 & RFC 3986 percent-encoding sets (`AsciiSet`) and
+/// zero-allocation SIMD `u8x32`/`u8x16` percent-encoder / percent-decoder.
+///
+/// Matches `percent-encoding 2.3.2` (`servo/rust-url`) semantics:
+/// non-ASCII bytes (`>= 0x80`) are always percent-encoded, and every `AsciiSet`
+/// is stored directly in 16-byte SIMD nibble-LUT layout so built-in and custom
+/// sets execute on the exact same vectorized fast path.
+namespace form_urlencoded
+
+// ---------------------------------------------------------------------------
+// `AsciiSet` — 16-Byte SIMD-Native Percent-Encode Set
+// ---------------------------------------------------------------------------
+
+/// Set of ASCII bytes that should be percent-encoded (non-ASCII bytes `0x80..=0xFF`
+/// are always percent-encoded).
+///
+/// Internally stores a 16-byte nibble lookup table (`lo_unchanged[low_nibble]`,
+/// bit `high_nibble` = `1` iff that ASCII byte passes through unchanged), so
+/// `AsciiSet` is both a compact 16-byte `Copy` value and directly usable by
+/// `u8x32.swizzle` / `u8x16.swizzle` without runtime table construction.
+@derive(Copy, Eq)
+pub struct AsciiSet {
+    priv lo_unchanged: [u8; 16],
+}
+
+priv fn ascii_set_remove_bit(lo: [u8; 16], b: u8) -> [u8; 16] {
+    let out: [u8; 16] = lo
+    if b < 128u8 {
+        let idx: u64 = (b & 15u8).to_u64()
+        let mask: u8 = 1u8 << (b >> 4u8)
+        out[idx] = out[idx] & ~mask
+    }
+    out
+}
+
+priv fn ascii_set_set_bit(lo: [u8; 16], b: u8) -> [u8; 16] {
+    let out: [u8; 16] = lo
+    if b < 128u8 {
+        let idx: u64 = (b & 15u8).to_u64()
+        let mask: u8 = 1u8 << (b >> 4u8)
+        out[idx] = out[idx] | mask
+    }
+    out
+}
+
+/// Returns `true` if `byte` must be percent-encoded under `set`.
+@inline(always)
+pub fn AsciiSet.should_percent_encode(set: AsciiSet, byte: u8) -> bool {
+    if byte >= 128u8 {
+        return true
+    }
+    (set.lo_unchanged[(byte & 15u8).to_u64()] & (1u8 << (byte >> 4u8))) == 0u8
+}
+
+/// Return a new [[AsciiSet]] that also percent-encodes `byte` (ASCII `< 0x80`;
+/// non-ASCII bytes are already encoded).
+@inline(always)
+pub fn AsciiSet.add(set: AsciiSet, byte: u8) -> AsciiSet {
+    AsciiSet { lo_unchanged: ascii_set_remove_bit(set.lo_unchanged, byte) }
+}
+
+/// Return a new [[AsciiSet]] that leaves `byte` (ASCII `< 0x80`) unencoded.
+@inline(always)
+pub fn AsciiSet.remove(set: AsciiSet, byte: u8) -> AsciiSet {
+    AsciiSet { lo_unchanged: ascii_set_set_bit(set.lo_unchanged, byte) }
+}
+
+/// Return the union of two [[AsciiSet]]s (encodes any byte encoded by either `a` or `b`).
+@inline(always)
+pub fn AsciiSet.union(a: AsciiSet, b: AsciiSet) -> AsciiSet {
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..16 {
+        out[i] = a.lo_unchanged[i] & b.lo_unchanged[i]
+    }
+    AsciiSet { lo_unchanged: out }
+}
+
+// ---------------------------------------------------------------------------
+// Standard WHATWG & RFC 3986 Percent-Encode Sets (`pub const`)
+// ---------------------------------------------------------------------------
+
+priv fn build_controls_set() -> AsciiSet {
+    // Unchanged: printable ASCII 0x20..=0x7E. Encoded: 0x00..=0x1F and 0x7F..=0xFF.
+    let lo: [u8; 16] = [0u8; 16]
+    for b in 0x20..0x7F {
+        let byte: u8 = b.to_u8()
+        let idx: u64 = (byte & 15u8).to_u64()
+        lo[idx] = lo[idx] | (1u8 << (byte >> 4u8))
+    }
+    AsciiSet { lo_unchanged: lo }
+}
+
+priv fn add_bytes_to_set(base: AsciiSet, extra: [u8]) -> AsciiSet {
+    let s: AsciiSet = base
+    let i: u64 = 0u64
+    while i < extra.len() {
+        s = s.add(extra[i])
+        i += 1u64
+    }
+    s
+}
+
+priv fn build_fragment_set() -> AsciiSet {
+    // CONTROLS + ' ', '"', '<', '>', '`'
+    add_bytes_to_set(build_controls_set(), [0x20u8, 0x22u8, 0x3Cu8, 0x3Eu8, 0x60u8])
+}
+
+priv fn build_query_set() -> AsciiSet {
+    // CONTROLS + ' ', '"', '#', '<', '>'
+    add_bytes_to_set(build_controls_set(), [0x20u8, 0x22u8, 0x23u8, 0x3Cu8, 0x3Eu8])
+}
+
+priv fn build_special_query_set() -> AsciiSet {
+    // QUERY + '\''
+    build_query_set().add(0x27u8)
+}
+
+priv fn build_path_set() -> AsciiSet {
+    // FRAGMENT + '#', '?', '{', '}'
+    add_bytes_to_set(build_fragment_set(), [0x23u8, 0x3Fu8, 0x7Bu8, 0x7Du8])
+}
+
+priv fn build_userinfo_set() -> AsciiSet {
+    // PATH + '/', ':', ';', '=', '@', '[', '\\', ']', '^', '|'
+    add_bytes_to_set(
+        build_path_set(),
+        [0x2Fu8, 0x3Au8, 0x3Bu8, 0x3Du8, 0x40u8, 0x5Bu8, 0x5Cu8, 0x5Du8, 0x5Eu8, 0x7Cu8],
+    )
+}
+
+priv fn build_component_set() -> AsciiSet {
+    // USERINFO + '$', '%', '&', '+', ','
+    add_bytes_to_set(build_userinfo_set(), [0x24u8, 0x25u8, 0x26u8, 0x2Bu8, 0x2Cu8])
+}
+
+priv fn build_non_alphanumeric_set() -> AsciiSet {
+    let lo: [u8; 16] = [0u8; 16]
+    for b in 0..128 {
+        let byte: u8 = b.to_u8()
+        if (byte >= 0x30u8 && byte <= 0x39u8)
+            || (byte >= 0x41u8 && byte <= 0x5Au8)
+            || (byte >= 0x61u8 && byte <= 0x7Au8)
+        {
+            let idx: u64 = (byte & 15u8).to_u64()
+            lo[idx] = lo[idx] | (1u8 << (byte >> 4u8))
+        }
+    }
+    AsciiSet { lo_unchanged: lo }
+}
+
+priv fn build_rfc3986_unreserved_complement_set() -> AsciiSet {
+    // RFC 3986 §2.3 unreserved: ALPHA / DIGIT / "-" / "." / "_" / "~"
+    build_non_alphanumeric_set()
+        .remove(0x2Du8) // '-'
+        .remove(0x2Eu8) // '.'
+        .remove(0x5Fu8) // '_'
+        .remove(0x7Eu8) // '~'
+}
+
+/// WHATWG C0 control percent-encode set: `0x00..=0x1F` and `0x7F..=0xFF`.
+pub const CONTROLS: AsciiSet = build_controls_set()
+
+/// WHATWG fragment percent-encode set: [[CONTROLS]] plus ` `, `"`, `<`, `>`, `` ` ``.
+pub const FRAGMENT: AsciiSet = build_fragment_set()
+
+/// WHATWG query percent-encode set: [[CONTROLS]] plus ` `, `"`, `#`, `<`, `>`.
+pub const QUERY: AsciiSet = build_query_set()
+
+/// WHATWG special-query percent-encode set: [[QUERY]] plus `'`.
+pub const SPECIAL_QUERY: AsciiSet = build_special_query_set()
+
+/// WHATWG path percent-encode set: [[FRAGMENT]] plus `#`, `?`, `{`, `}`.
+pub const PATH: AsciiSet = build_path_set()
+
+/// WHATWG userinfo percent-encode set: [[PATH]] plus `/`, `:`, `;`, `=`, `@`, `[`, `\`, `]`, `^`, `|`.
+pub const USERINFO: AsciiSet = build_userinfo_set()
+
+/// WHATWG component percent-encode set: [[USERINFO]] plus `$`, `%`, `&`, `+`, `,`.
+pub const COMPONENT: AsciiSet = build_component_set()
+
+/// Encodes every byte except ASCII alphanumerics (`0-9`, `A-Z`, `a-z`).
+pub const NON_ALPHANUMERIC: AsciiSet = build_non_alphanumeric_set()
+
+/// RFC 3986 §2.3 unreserved complement: encodes every byte except `ALPHA / DIGIT / "-" / "." / "_" / "~"`.
+pub const RFC3986_UNRESERVED_COMPLEMENT: AsciiSet = build_rfc3986_unreserved_complement_set()
+
+// ---------------------------------------------------------------------------
+// SIMD Percent-Encoding Functions
+// ---------------------------------------------------------------------------
+
+/// Compute the exact output byte length of percent-encoding `input` with `set`
+/// without allocating.
+@overflow(wrap)
+pub fn percent_encode_len(input: [u8], set: AsciiSet) -> u64 {
+    let n: u64 = input.len()
+    let i: u64 = 0u64
+    let out_len: u64 = 0u64
+    while i < n {
+        let stop: u64 = scan_nibble_unchanged_end(input, i, n, set.lo_unchanged)
+        out_len += stop - i
+        i = stop
+        while i < n && set.should_percent_encode(input[i]) {
+            out_len += 3u64
+            i += 1u64
+        }
+    }
+    out_len
+}
+
+/// Percent-encode `input` under `set` directly into `dst[0..]` using fused
+/// `u8x32`/`u8x16` SIMD nibble-LUT copy + packed 512-byte uppercase hex table.
+///
+/// Zero heap allocations (proven under `@budget(max_heap_allocs: 0)`).
+/// Fails with [[FormError.BufferTooSmall]] if `dst` cannot hold the encoded output.
+@overflow(wrap)
+pub fn percent_encode_into(input: [u8], set: AsciiSet, mut dst: [u8]) -> u64 fails { FormError } {
+    let n: u64 = input.len()
+    let cap: u64 = dst.len()
+    let i: u64 = 0u64
+    let w: u64 = 0u64
+
+    if n >= 32u64 {
+        let lo_lut32: simd<u8, 32> = std.simd.u8x32.from_array(std.bytes.repeat_lut16_to_32(set.lo_unchanged))
+        let hi_lut32: simd<u8, 32> = std.simd.u8x32.from_array(ASCII_NIBBLE_HI32)
+        let mask0f: simd<u8, 32> = std.simd.u8x32.splat(15u8)
+        let sh4: simd<u8, 32> = std.simd.u8x32.splat(4u8)
+        let zero: simd<u8, 32> = std.simd.u8x32.splat(0u8)
+
+        while i + 32u64 <= n {
+            let v: simd<u8, 32> = std.simd.u8x32.load(input, i)
+            let m: u32 = need_encode_mask32(v, lo_lut32, hi_lut32, mask0f, sh4, zero)
+            if m == 0u32 {
+                if w + 32u64 > cap {
+                    fail .BufferTooSmall { needed: percent_encode_len(input, set), available: cap }
+                }
+                std.simd.u8x32.store(v, mut dst, w)
+                i += 32u64
+                w += 32u64
+            } else {
+                let tz: u64 = m.trailing_zeros().to_u64()
+                if tz > 0u64 {
+                    if w + tz > cap {
+                        fail .BufferTooSmall { needed: percent_encode_len(input, set), available: cap }
+                    }
+                    copy_bytes(input, i, mut dst, w, tz)
+                    i += tz
+                    w += tz
+                }
+                while i < n && set.should_percent_encode(input[i]) {
+                    if w + 3u64 > cap {
+                        fail .BufferTooSmall { needed: percent_encode_len(input, set), available: cap }
+                    }
+                    let idx: u64 = input[i].to_u64() * 2u64
+                    dst[w] = 0x25u8
+                    dst[w + 1u64] = HEX_UPPER_PAIR[idx]
+                    dst[w + 2u64] = HEX_UPPER_PAIR[idx + 1u64]
+                    w += 3u64
+                    i += 1u64
+                }
+            }
+        }
+    }
+
+    if i + 16u64 <= n {
+        let lo_lut16: simd<u8, 16> = std.simd.u8x16.from_array(set.lo_unchanged)
+        let hi_lut16: simd<u8, 16> = std.simd.u8x16.from_array(ASCII_NIBBLE_HI16)
+        let mask0f: simd<u8, 16> = std.simd.u8x16.splat(15u8)
+        let sh4: simd<u8, 16> = std.simd.u8x16.splat(4u8)
+        let zero: simd<u8, 16> = std.simd.u8x16.splat(0u8)
+        let v: simd<u8, 16> = std.simd.u8x16.load(input, i)
+        let m: u32 = need_encode_mask16(v, lo_lut16, hi_lut16, mask0f, sh4, zero)
+        if m == 0u32 {
+            if w + 16u64 > cap {
+                fail .BufferTooSmall { needed: percent_encode_len(input, set), available: cap }
+            }
+            std.simd.u8x16.store(v, mut dst, w)
+            i += 16u64
+            w += 16u64
+        } else {
+            let tz: u64 = m.trailing_zeros().to_u64()
+            if tz > 0u64 {
+                if w + tz > cap {
+                    fail .BufferTooSmall { needed: percent_encode_len(input, set), available: cap }
+                }
+                copy_bytes(input, i, mut dst, w, tz)
+                i += tz
+                w += tz
+            }
+        }
+    }
+
+    while i < n {
+        let b: u8 = input[i]
+        if set.should_percent_encode(b) {
+            if w + 3u64 > cap {
+                fail .BufferTooSmall { needed: percent_encode_len(input, set), available: cap }
+            }
+            let idx: u64 = b.to_u64() * 2u64
+            dst[w] = 0x25u8
+            dst[w + 1u64] = HEX_UPPER_PAIR[idx]
+            dst[w + 2u64] = HEX_UPPER_PAIR[idx + 1u64]
+            w += 3u64
+        } else {
+            if w + 1u64 > cap {
+                fail .BufferTooSmall { needed: percent_encode_len(input, set), available: cap }
+            }
+            dst[w] = b
+            w += 1u64
+        }
+        i += 1u64
+    }
+    w
+}
+
+/// Append percent-encoded bytes of `input` under `set` into `out`.
+pub fn percent_encode_append(input: [u8], set: AsciiSet, mut out: std.bytes.Bytes) {
+    let n: u64 = input.len()
+    out.reserve(n)
+    let i: u64 = 0u64
+    while i < n {
+        let stop: u64 = scan_nibble_unchanged_end(input, i, n, set.lo_unchanged)
+        if stop > i {
+            out.push_bytes(input[i..stop])
+            i = stop
+        }
+        while i < n && set.should_percent_encode(input[i]) {
+            let idx: u64 = input[i].to_u64() * 2u64
+            out.push_byte(0x25u8)
+            out.push_byte(HEX_UPPER_PAIR[idx])
+            out.push_byte(HEX_UPPER_PAIR[idx + 1u64])
+            i += 1u64
+        }
+    }
+}
+
+/// Percent-encode arbitrary bytes under `set` into a fresh ASCII `str`.
+pub fn percent_encode(input: [u8], set: AsciiSet) -> str {
+    let n: u64 = input.len()
+    if n == 0u64 {
+        return ""
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    percent_encode_append(input, set, mut out)
+    out.into_str_lossy()
+}
+
+/// Percent-encode a UTF-8 `str` under `set` into a fresh ASCII `str`.
+@inline(always)
+pub fn utf8_percent_encode(input: str, set: AsciiSet) -> str {
+    percent_encode(input, set)
+}
+
+// ---------------------------------------------------------------------------
+// SIMD Percent-Decoding Functions (Raw Bytes — No `+` Replacement)
+// ---------------------------------------------------------------------------
+
+/// Compute the exact raw byte length produced by percent-decoding `input`
+/// (invalid `%`, `%X`, `%GG` sequences pass through literally).
+@overflow(wrap)
+pub fn percent_decode_len(input: [u8]) -> u64 {
+    let n: u64 = input.len()
+    let i: u64 = 0u64
+    let out_len: u64 = 0u64
+    while i < n {
+        let pct: u64 = std.bytes.find_byte(input, i, n, 0x25u8)
+        out_len += pct - i
+        if pct >= n {
+            break
+        }
+        if pct + 2u64 < n {
+            let h: u8 = HEX_VAL_LUT[input[pct + 1u64].to_u64()]
+            let l: u8 = HEX_VAL_LUT[input[pct + 2u64].to_u64()]
+            if (h | l) < 16u8 {
+                out_len += 1u64
+                i = pct + 3u64
+                continue
+            }
+        }
+        out_len += 1u64
+        i = pct + 1u64
+    }
+    out_len
+}
+
+/// Percent-decode `input` into raw bytes in `dst[0..]` without replacing `+`
+/// and without modifying non-UTF-8 bytes.
+///
+/// Matches `percent_encoding::percent_decode`: valid `%XX` (case-insensitive hex)
+/// decodes to one byte; incomplete or invalid `%` sequences pass through literally.
+/// Zero heap allocations (proven under `@budget(max_heap_allocs: 0)`).
+@overflow(wrap)
+pub fn percent_decode_into(input: [u8], mut dst: [u8]) -> u64 fails { FormError } {
+    let n: u64 = input.len()
+    let cap: u64 = dst.len()
+    let i: u64 = 0u64
+    let w: u64 = 0u64
+    while i < n {
+        let pct: u64 = std.bytes.find_byte(input, i, n, 0x25u8)
+        let chunk: u64 = pct - i
+        if chunk > 0u64 {
+            if w + chunk > cap {
+                fail .BufferTooSmall { needed: percent_decode_len(input), available: cap }
+            }
+            copy_bytes(input, i, mut dst, w, chunk)
+            w += chunk
+        }
+        if pct >= n {
+            break
+        }
+        if pct + 2u64 < n {
+            let h: u8 = HEX_VAL_LUT[input[pct + 1u64].to_u64()]
+            let l: u8 = HEX_VAL_LUT[input[pct + 2u64].to_u64()]
+            if (h | l) < 16u8 {
+                if w + 1u64 > cap {
+                    fail .BufferTooSmall { needed: percent_decode_len(input), available: cap }
+                }
+                dst[w] = (h << 4u8) | l
+                w += 1u64
+                i = pct + 3u64
+                continue
+            }
+        }
+        if w + 1u64 > cap {
+            fail .BufferTooSmall { needed: percent_decode_len(input), available: cap }
+        }
+        dst[w] = 0x25u8
+        w += 1u64
+        i = pct + 1u64
+    }
+    w
+}
+
+/// Percent-decode `input` into a fresh `Vec<u8>` (raw bytes, no `+` replacement).
+pub fn percent_decode(input: [u8]) -> Vec<u8> {
+    let n: u64 = input.len()
+    let first: u64 = std.bytes.find_byte(input, 0u64, n, 0x25u8)
+    if first >= n {
+        return input.to_vec()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    if first > 0u64 {
+        out.push_bytes(input[0u64..first])
+    }
+    let i: u64 = first
+    while i < n {
+        let pct: u64 = std.bytes.find_byte(input, i, n, 0x25u8)
+        if pct > i {
+            out.push_bytes(input[i..pct])
+        }
+        if pct >= n {
+            break
+        }
+        if pct + 2u64 < n {
+            let h: u8 = HEX_VAL_LUT[input[pct + 1u64].to_u64()]
+            let l: u8 = HEX_VAL_LUT[input[pct + 2u64].to_u64()]
+            if (h | l) < 16u8 {
+                out.push_byte((h << 4u8) | l)
+                i = pct + 3u64
+                continue
+            }
+        }
+        out.push_byte(0x25u8)
+        i = pct + 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Percent-decode `input` and validate strict UTF-8 (no `+` replacement).
+pub fn percent_decode_utf8(input: [u8]) -> str fails { std.Malformed } {
+    let n: u64 = input.len()
+    if std.bytes.find_byte(input, 0u64, n, 0x25u8) >= n {
+        return std.text.from_utf8_slice(input)?
+    }
+    let raw: Vec<u8> = percent_decode(input)
+    std.text.from_utf8(raw)?
+}
+
+/// Percent-decode `input` and decode lossily as UTF-8 (`U+FFFD` replacement, no `+` replacement).
+pub fn percent_decode_utf8_lossy(input: [u8]) -> str {
+    let n: u64 = input.len()
+    if std.bytes.find_byte(input, 0u64, n, 0x25u8) >= n {
+        return std.text.from_utf8_lossy(input)
+    }
+    let raw: Vec<u8> = percent_decode(input)
+    raw.into_str_lossy()
+}

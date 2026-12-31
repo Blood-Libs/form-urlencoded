@@ -1,0 +1,845 @@
+/// WHATWG URL Standard §5.1 `application/x-www-form-urlencoded` parser,
+/// SIMD `+` -> `' '` & `%XX` decoder, exact Unicode §3.9 Table 3-7 lossy UTF-8
+/// decoder (`U+FFFD` maximal-subpart replacement), zero-copy `ParseStr` / `PairView`,
+/// and zero-allocation `parse_bytes` / `parse_next_into` / `parse_into` APIs.
+namespace form_urlencoded
+
+// ---------------------------------------------------------------------------
+// Exact Unicode §3.9 Table 3-7 / WHATWG UTF-8 Maximal-Subpart Lossy Decoder
+// ---------------------------------------------------------------------------
+
+/// Classify the UTF-8 sequence starting at `bytes[i]` (`i < end`).
+///
+/// Returns `(true, valid_len)` (`1..=4`) for a well-formed UTF-8 scalar, or
+/// `(false, subpart_len)` (`1..=3`) for the maximal subpart of an ill-formed
+/// subsequence (Unicode Standard §3.9 Table 3-7 / WHATWG Encoding Standard /
+/// Rust `String::from_utf8_lossy`).
+@inline
+@overflow(wrap)
+priv fn utf8_classify_step(bytes: [u8], i: u64, end: u64) -> (bool, u64)
+    requires i < end && end <= bytes.len()
+{
+    let b0: u8 = bytes[i]
+    if b0 < 0x80u8 {
+        return (true, 1u64)
+    }
+    if b0 < 0xC2u8 || b0 > 0xF4u8 {
+        return (false, 1u64)
+    }
+    if b0 < 0xE0u8 {
+        if i + 1u64 < end {
+            let b1: u8 = bytes[i + 1u64]
+            if b1 >= 0x80u8 && b1 <= 0xBFu8 {
+                return (true, 2u64)
+            }
+        }
+        return (false, 1u64)
+    }
+    if b0 < 0xF0u8 {
+        let lo: u8 = if b0 == 0xE0u8 { 0xA0u8 } else { 0x80u8 }
+        let hi: u8 = if b0 == 0xEDu8 { 0x9Fu8 } else { 0xBFu8 }
+        if i + 1u64 >= end {
+            return (false, 1u64)
+        }
+        let b1: u8 = bytes[i + 1u64]
+        if b1 < lo || b1 > hi {
+            return (false, 1u64)
+        }
+        if i + 2u64 >= end {
+            return (false, 2u64)
+        }
+        let b2: u8 = bytes[i + 2u64]
+        if b2 < 0x80u8 || b2 > 0xBFu8 {
+            return (false, 2u64)
+        }
+        return (true, 3u64)
+    }
+    // 0xF0..=0xF4 (4-byte scalar)
+    let lo: u8 = if b0 == 0xF0u8 { 0x90u8 } else { 0x80u8 }
+    let hi: u8 = if b0 == 0xF4u8 { 0x8Fu8 } else { 0xBFu8 }
+    if i + 1u64 >= end {
+        return (false, 1u64)
+    }
+    let b1: u8 = bytes[i + 1u64]
+    if b1 < lo || b1 > hi {
+        return (false, 1u64)
+    }
+    if i + 2u64 >= end {
+        return (false, 2u64)
+    }
+    let b2: u8 = bytes[i + 2u64]
+    if b2 < 0x80u8 || b2 > 0xBFu8 {
+        return (false, 2u64)
+    }
+    if i + 3u64 >= end {
+        return (false, 3u64)
+    }
+    let b3: u8 = bytes[i + 3u64]
+    if b3 < 0x80u8 || b3 > 0xBFu8 {
+        return (false, 3u64)
+    }
+    (true, 4u64)
+}
+
+/// Fix ill-formed UTF-8 in `buf[0..raw_len]` IN PLACE with zero heap allocations,
+/// starting from the first failing byte `first_err` reported by `std.bytes.validate_utf8`.
+///
+/// Every maximal ill-formed subsequence has length `1..=3` and maps to 3 bytes
+/// (`0xEF 0xBF 0xBD`), so `final_len >= raw_len` holds on every suffix. Shifting
+/// `buf[first_bad..raw_len]` backward to `buf[final_len - tail_len..final_len]`
+/// guarantees `dst_o <= src_i` at every forward write without any auxiliary buffer.
+@cold
+@overflow(wrap)
+priv fn fix_utf8_lossy_in_place(mut buf: [u8], raw_len: u64, first_err: u64) -> u64 fails { FormError }
+    requires raw_len <= buf.len() && first_err <= raw_len
+{
+    let first_bad: u64 = std.bytes.utf8_rewind_incomplete(buf[0u64..raw_len], first_err)
+    let final_len: u64 = first_bad
+    let p: u64 = first_bad
+    while p < raw_len {
+        let (ok, step): (bool, u64) = utf8_classify_step(buf, p, raw_len)
+        final_len += if ok { step } else { 3u64 }
+        p += step
+    }
+    if final_len > buf.len() {
+        fail .BufferTooSmall { needed: final_len, available: buf.len() }
+    }
+    let tail_len: u64 = raw_len - first_bad
+    let src_start: u64 = final_len - tail_len
+    if src_start > first_bad {
+        let k: u64 = tail_len
+        while k > 0u64 {
+            k -= 1u64
+            buf[src_start + k] = buf[first_bad + k]
+        }
+    }
+    let src_i: u64 = src_start
+    let dst_o: u64 = first_bad
+    while src_i < final_len {
+        let (ok, step): (bool, u64) = utf8_classify_step(buf, src_i, final_len)
+        if ok {
+            if dst_o != src_i {
+                let j: u64 = 0u64
+                while j < step {
+                    buf[dst_o + j] = buf[src_i + j]
+                    j += 1u64
+                }
+            }
+            dst_o += step
+            src_i += step
+        } else {
+            buf[dst_o] = 0xEFu8
+            buf[dst_o + 1u64] = 0xBFu8
+            buf[dst_o + 2u64] = 0xBDu8
+            dst_o += 3u64
+            src_i += step
+        }
+    }
+    final_len
+}
+
+/// Decode arbitrary bytes `src` as lossy UTF-8 into `dst[0..]` with zero heap
+/// allocations, replacing each maximal ill-formed subsequence with `U+FFFD`
+/// (`0xEF 0xBF 0xBD`).
+@overflow(wrap)
+pub fn decode_utf8_lossy_into(src: [u8], mut dst: [u8]) -> u64 fails { FormError } {
+    let n: u64 = src.len()
+    let cap: u64 = dst.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let err_at: Option<u64> = try {
+        std.bytes.validate_utf8(src)?
+        .None
+    } catch {
+        std.Malformed { at } => .Some(at),
+    }
+    let .Some(at) = err_at else {
+        if n > cap {
+            fail .BufferTooSmall { needed: n, available: cap }
+        }
+        copy_bytes(src, 0u64, mut dst, 0u64, n)
+        return n
+    }
+    let first_bad: u64 = std.bytes.utf8_rewind_incomplete(src, at)
+    let needed: u64 = first_bad
+    let p: u64 = first_bad
+    while p < n {
+        let (ok, step): (bool, u64) = utf8_classify_step(src, p, n)
+        needed += if ok { step } else { 3u64 }
+        p += step
+    }
+    if needed > cap {
+        fail .BufferTooSmall { needed: needed, available: cap }
+    }
+    if first_bad > 0u64 {
+        copy_bytes(src, 0u64, mut dst, 0u64, first_bad)
+    }
+    let src_i: u64 = first_bad
+    let dst_o: u64 = first_bad
+    while src_i < n {
+        let (ok, step): (bool, u64) = utf8_classify_step(src, src_i, n)
+        if ok {
+            let j: u64 = 0u64
+            while j < step {
+                dst[dst_o + j] = src[src_i + j]
+                j += 1u64
+            }
+            dst_o += step
+            src_i += step
+        } else {
+            dst[dst_o] = 0xEFu8
+            dst[dst_o + 1u64] = 0xBFu8
+            dst[dst_o + 2u64] = 0xBDu8
+            dst_o += 3u64
+            src_i += step
+        }
+    }
+    dst_o
+}
+
+// ---------------------------------------------------------------------------
+// `+` Replacement & Single-Pass Form-Urlencoded Component Decoder
+// ---------------------------------------------------------------------------
+
+/// Replace every `'+'` (`0x2B`) byte with `' '` (`0x20`) directly into `dst[0..]`
+/// using `u8x32`/`u8x16` SIMD select, with zero heap allocations.
+@overflow(wrap)
+pub fn replace_plus_into(input: [u8], mut dst: [u8]) -> u64 fails { FormError } {
+    let n: u64 = input.len()
+    let cap: u64 = dst.len()
+    if n > cap {
+        fail .BufferTooSmall { needed: n, available: cap }
+    }
+    let i: u64 = 0u64
+    if n >= 32u64 {
+        let plus32: simd<u8, 32> = std.simd.u8x32.splat(0x2Bu8)
+        let sp32: simd<u8, 32> = std.simd.u8x32.splat(0x20u8)
+        while i + 32u64 <= n {
+            let v: simd<u8, 32> = std.simd.u8x32.load(input, i)
+            let out_v: simd<u8, 32> = std.simd.u8x32.select(v == plus32, sp32, v)
+            std.simd.u8x32.store(out_v, mut dst, i)
+            i += 32u64
+        }
+    }
+    if i + 16u64 <= n {
+        let plus16: simd<u8, 16> = std.simd.u8x16.splat(0x2Bu8)
+        let sp16: simd<u8, 16> = std.simd.u8x16.splat(0x20u8)
+        let v: simd<u8, 16> = std.simd.u8x16.load(input, i)
+        let out_v: simd<u8, 16> = std.simd.u8x16.select(v == plus16, sp16, v)
+        std.simd.u8x16.store(out_v, mut dst, i)
+        i += 16u64
+    }
+    while i < n {
+        let b: u8 = input[i]
+        dst[i] = if b == 0x2Bu8 { 0x20u8 } else { b }
+        i += 1u64
+    }
+    n
+}
+
+/// Replace every `'+'` (`0x2B`) byte with `' '` (`0x20`), returning a fresh `Vec<u8>`.
+pub fn replace_plus(input: [u8]) -> Vec<u8> {
+    let n: u64 = input.len()
+    let out: Vec<u8> = Vec.filled(n, 0u8)
+    let _ = replace_plus_into(input, mut out.view_of_mut()) catch {
+        FormError.BufferTooSmall { .. } => 0u64,
+        FormError.AlreadyFinished => 0u64,
+    }
+    out
+}
+
+/// Pull one decoded byte (`+` -> `' '`, valid `%XX` -> byte, invalid `%` -> `'%'`)
+/// from `input[pos..n]`, returning `(decoded_byte, next_pos)`.
+@inline(always)
+@overflow(wrap)
+priv fn pull_form_byte(input: [u8], pos: u64, n: u64) -> (u8, u64)
+    requires pos < n && n <= input.len()
+{
+    let b: u8 = input[pos]
+    if b == 0x2Bu8 {
+        return (0x20u8, pos + 1u64)
+    }
+    if b == 0x25u8 && pos + 2u64 < n {
+        let h: u8 = HEX_VAL_LUT[input[pos + 1u64].to_u64()]
+        let l: u8 = HEX_VAL_LUT[input[pos + 2u64].to_u64()]
+        if (h | l) < 16u8 {
+            return ((h << 4u8) | l, pos + 3u64)
+        }
+    }
+    (b, pos + 1u64)
+}
+
+/// Compute the exact UTF-8 lossy decoded byte length of a single form-urlencoded
+/// key or value (`+` -> `' '`, `%XX` decode, Unicode Table 3-7 `U+FFFD` lossy UTF-8)
+/// with zero heap allocations.
+@overflow(wrap)
+pub fn decoded_lossy_len(input: [u8]) -> u64 {
+    let n: u64 = input.len()
+    let i: u64 = 0u64
+    let out_len: u64 = 0u64
+
+    if n >= 32u64 {
+        let pct32: simd<u8, 32> = std.simd.u8x32.splat(0x25u8)
+        let hi32: simd<u8, 32> = std.simd.u8x32.splat(0x80u8)
+        while i + 32u64 <= n {
+            let v: simd<u8, 32> = std.simd.u8x32.load(input, i)
+            let m: u32 = ((v == pct32) | (v >= hi32)).bitmask()
+            if m == 0u32 {
+                out_len += 32u64
+                i += 32u64
+            } else {
+                let tz: u64 = m.trailing_zeros().to_u64()
+                out_len += tz
+                i += tz
+                break
+            }
+        }
+    }
+
+    while i < n {
+        let (b0, p1): (u8, u64) = pull_form_byte(input, i, n)
+        if b0 < 0x80u8 {
+            out_len += 1u64
+            i = p1
+        } else {
+            let win: [u8; 4] = [b0, 0u8, 0u8, 0u8]
+            let ends: [u64; 4] = [p1, p1, p1, p1]
+            let cnt: u64 = 1u64
+            let cur: u64 = p1
+            while cnt < 4u64 && cur < n {
+                let (bx, px): (u8, u64) = pull_form_byte(input, cur, n)
+                win[cnt] = bx
+                ends[cnt] = px
+                cnt += 1u64
+                cur = px
+            }
+            let (ok, step): (bool, u64) = utf8_classify_step(win, 0u64, cnt)
+            out_len += if ok { step } else { 3u64 }
+            i = ends[step - 1u64]
+        }
+    }
+    out_len
+}
+
+/// Decode a single form-urlencoded key or value (`+` -> `' '`, `%XX` percent-decode,
+/// exact WHATWG / Rust `from_utf8_lossy` UTF-8 lossy decoding) directly into
+/// `dst[0..]` with **zero heap allocations** (proven under `@budget(max_heap_allocs: 0)`).
+///
+/// Uses a fused `u8x32`/`u8x16` SIMD pass that replaces `'+'` -> `' '` in parallel
+/// and skips UTF-8 validation completely when all decoded bytes are ASCII `< 0x80`.
+/// When non-ASCII bytes are produced, validates with Keiser-Lemire SIMD
+/// (`std.bytes.validate_utf8`) and fixes any malformed sequences in place.
+@overflow(wrap)
+pub fn decode_lossy_into(input: [u8], mut dst: [u8]) -> u64 fails { FormError } {
+    let n: u64 = input.len()
+    let cap: u64 = dst.len()
+    let i: u64 = 0u64
+    let w: u64 = 0u64
+    let has_non_ascii: bool = false
+
+    if n >= 32u64 {
+        let pct32: simd<u8, 32> = std.simd.u8x32.splat(0x25u8)
+        let plus32: simd<u8, 32> = std.simd.u8x32.splat(0x2Bu8)
+        let sp32: simd<u8, 32> = std.simd.u8x32.splat(0x20u8)
+        let hi32: simd<u8, 32> = std.simd.u8x32.splat(0x80u8)
+
+        while i + 32u64 <= n {
+            let v: simd<u8, 32> = std.simd.u8x32.load(input, i)
+            let m_slow: u32 = ((v == pct32) | (v >= hi32)).bitmask()
+            if m_slow == 0u32 {
+                if w + 32u64 > cap {
+                    fail .BufferTooSmall { needed: decoded_lossy_len(input), available: cap }
+                }
+                let out_v: simd<u8, 32> = std.simd.u8x32.select(v == plus32, sp32, v)
+                std.simd.u8x32.store(out_v, mut dst, w)
+                i += 32u64
+                w += 32u64
+            } else {
+                let tz: u64 = m_slow.trailing_zeros().to_u64()
+                if tz > 0u64 {
+                    if w + tz > cap {
+                        fail .BufferTooSmall { needed: decoded_lossy_len(input), available: cap }
+                    }
+                    let k: u64 = 0u64
+                    while k < tz {
+                        let c: u8 = input[i + k]
+                        dst[w + k] = if c == 0x2Bu8 { 0x20u8 } else { c }
+                        k += 1u64
+                    }
+                    i += tz
+                    w += tz
+                }
+                while i < n {
+                    let b: u8 = input[i]
+                    if b == 0x25u8 {
+                        if i + 2u64 < n {
+                            let h: u8 = HEX_VAL_LUT[input[i + 1u64].to_u64()]
+                            let l: u8 = HEX_VAL_LUT[input[i + 2u64].to_u64()]
+                            if (h | l) < 16u8 {
+                                if w + 1u64 > cap {
+                                    fail .BufferTooSmall { needed: decoded_lossy_len(input), available: cap }
+                                }
+                                let dec: u8 = (h << 4u8) | l
+                                if dec >= 0x80u8 {
+                                    has_non_ascii = true
+                                }
+                                dst[w] = dec
+                                w += 1u64
+                                i += 3u64
+                                continue
+                            }
+                        }
+                        if w + 1u64 > cap {
+                            fail .BufferTooSmall { needed: decoded_lossy_len(input), available: cap }
+                        }
+                        dst[w] = 0x25u8
+                        w += 1u64
+                        i += 1u64
+                    } else if b >= 0x80u8 {
+                        if w + 1u64 > cap {
+                            fail .BufferTooSmall { needed: decoded_lossy_len(input), available: cap }
+                        }
+                        has_non_ascii = true
+                        dst[w] = b
+                        w += 1u64
+                        i += 1u64
+                    } else {
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    if i + 16u64 <= n {
+        let pct16: simd<u8, 16> = std.simd.u8x16.splat(0x25u8)
+        let plus16: simd<u8, 16> = std.simd.u8x16.splat(0x2Bu8)
+        let sp16: simd<u8, 16> = std.simd.u8x16.splat(0x20u8)
+        let hi16: simd<u8, 16> = std.simd.u8x16.splat(0x80u8)
+        let v: simd<u8, 16> = std.simd.u8x16.load(input, i)
+        let m_slow: u32 = ((v == pct16) | (v >= hi16)).bitmask()
+        if m_slow == 0u32 {
+            if w + 16u64 > cap {
+                fail .BufferTooSmall { needed: decoded_lossy_len(input), available: cap }
+            }
+            let out_v: simd<u8, 16> = std.simd.u8x16.select(v == plus16, sp16, v)
+            std.simd.u8x16.store(out_v, mut dst, w)
+            i += 16u64
+            w += 16u64
+        } else {
+            let tz: u64 = m_slow.trailing_zeros().to_u64()
+            if tz > 0u64 {
+                if w + tz > cap {
+                    fail .BufferTooSmall { needed: decoded_lossy_len(input), available: cap }
+                }
+                let k: u64 = 0u64
+                while k < tz {
+                    let c: u8 = input[i + k]
+                    dst[w + k] = if c == 0x2Bu8 { 0x20u8 } else { c }
+                    k += 1u64
+                }
+                i += tz
+                w += tz
+            }
+        }
+    }
+
+    while i < n {
+        let b: u8 = input[i]
+        if b == 0x25u8 {
+            if i + 2u64 < n {
+                let h: u8 = HEX_VAL_LUT[input[i + 1u64].to_u64()]
+                let l: u8 = HEX_VAL_LUT[input[i + 2u64].to_u64()]
+                if (h | l) < 16u8 {
+                    if w + 1u64 > cap {
+                        fail .BufferTooSmall { needed: decoded_lossy_len(input), available: cap }
+                    }
+                    let dec: u8 = (h << 4u8) | l
+                    if dec >= 0x80u8 {
+                        has_non_ascii = true
+                    }
+                    dst[w] = dec
+                    w += 1u64
+                    i += 3u64
+                    continue
+                }
+            }
+            if w + 1u64 > cap {
+                fail .BufferTooSmall { needed: decoded_lossy_len(input), available: cap }
+            }
+            dst[w] = 0x25u8
+            w += 1u64
+            i += 1u64
+        } else if b == 0x2Bu8 {
+            if w + 1u64 > cap {
+                fail .BufferTooSmall { needed: decoded_lossy_len(input), available: cap }
+            }
+            dst[w] = 0x20u8
+            w += 1u64
+            i += 1u64
+        } else {
+            if w + 1u64 > cap {
+                fail .BufferTooSmall { needed: decoded_lossy_len(input), available: cap }
+            }
+            if b >= 0x80u8 {
+                has_non_ascii = true
+            }
+            dst[w] = b
+            w += 1u64
+            i += 1u64
+        }
+    }
+
+    if has_non_ascii {
+        try {
+            std.bytes.validate_utf8(dst[0u64..w])?
+        } catch {
+            std.Malformed { at } => {
+                return fix_utf8_lossy_in_place(mut dst, w, at)?
+            },
+        }
+    }
+    w
+}
+
+/// Decode a single form-urlencoded key or value into an owned `str` (replacing
+/// `+` -> `' '`, decoding `%XX`, and applying exact WHATWG UTF-8 lossy decoding).
+pub fn decode_str_lossy(input: [u8]) -> str {
+    let n: u64 = input.len()
+    if n == 0u64 {
+        return ""
+    }
+    let special: u64 = std.bytes.find_byte2(input, 0u64, n, 0x25u8, 0x2Bu8)
+    if special >= n {
+        return std.text.from_utf8_lossy(input)
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    if special > 0u64 {
+        out.push_bytes(input[0u64..special])
+    }
+    let i: u64 = special
+    while i < n {
+        let next_sp: u64 = std.bytes.find_byte2(input, i, n, 0x25u8, 0x2Bu8)
+        if next_sp > i {
+            out.push_bytes(input[i..next_sp])
+            i = next_sp
+        }
+        if i >= n {
+            break
+        }
+        let b: u8 = input[i]
+        if b == 0x2Bu8 {
+            out.push_byte(0x20u8)
+            i += 1u64
+        } else {
+            if i + 2u64 < n {
+                let h: u8 = HEX_VAL_LUT[input[i + 1u64].to_u64()]
+                let l: u8 = HEX_VAL_LUT[input[i + 2u64].to_u64()]
+                if (h | l) < 16u8 {
+                    out.push_byte((h << 4u8) | l)
+                    i += 3u64
+                    continue
+                }
+            }
+            out.push_byte(0x25u8)
+            i += 1u64
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Zero-copy-capable decoder for a `str` slice `input[start..end]`:
+/// returns `.Borrowed(input[start..end])` with zero allocation whenever no
+/// `'%'` or `'+'` is present, and `.Owned(...)` otherwise.
+@inline
+pub fn decode_cow_str(input: str, start: u64, end: u64) -> CowStr from { input }
+    requires start <= end && end <= input.len()
+{
+    let bs: [u8] = input
+    if std.bytes.find_byte2(bs, start, end, 0x25u8, 0x2Bu8) >= end {
+        return .Borrowed(input[start..end])
+    }
+    .Owned(decode_str_lossy(bs[start..end]))
+}
+
+// ---------------------------------------------------------------------------
+// Raw Segment Splitter (WHATWG §5.1)
+// ---------------------------------------------------------------------------
+
+/// Advance cursor `pos` through `input[pos..end]` to extract the next non-empty
+/// `&`-separated segment, split at its first `'='` byte.
+///
+/// Exact WHATWG URL Standard §5.1 rules:
+/// - Empty segments (`""`, `"a=1&&b=2"`, leading/trailing `'&'`) are skipped.
+/// - Segments without `'='` (`"foo"`) yield `key = "foo", value = "", has_eq = false`.
+/// - Segments starting with `'='` (`"=bar"`) yield `key = "", value = "bar", has_eq = true`.
+/// - Extra `'='` bytes stay inside `value` (`"a=b=c"` -> `key = "a", value = "b=c"`).
+@inline
+priv fn next_raw_span(input: [u8], mut pos: u64, end: u64) -> Option<RawPairSpan>
+    requires pos <= end && end <= input.len()
+{
+    while pos < end {
+        let amp: u64 = std.bytes.find_byte(input, pos, end, 0x26u8)
+        let seg_start: u64 = pos
+        let seg_end: u64 = amp
+        pos = if amp < end { amp + 1u64 } else { end }
+        if seg_start == seg_end {
+            continue
+        }
+        let eq: u64 = std.bytes.find_byte(input, seg_start, seg_end, 0x3Du8)
+        if eq < seg_end {
+            return .Some(RawPairSpan {
+                key_start: seg_start,
+                key_end: eq,
+                val_start: eq + 1u64,
+                val_end: seg_end,
+                has_eq: true,
+            })
+        }
+        return .Some(RawPairSpan {
+            key_start: seg_start,
+            key_end: seg_end,
+            val_start: seg_end,
+            val_end: seg_end,
+            has_eq: false,
+        })
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// `ParseBytes` — Zero-Borrow, Copyable Index Cursor Over `[u8]`
+// ---------------------------------------------------------------------------
+
+/// Copyable cursor over a byte range `[pos..end]` for zero-allocation WHATWG
+/// `application/x-www-form-urlencoded` parsing.
+@derive(Copy, Eq)
+pub struct ParseBytes {
+    priv pos: u64,
+    priv end: u64,
+}
+
+/// Create a [[ParseBytes]] cursor over all of `input`.
+@inline(always)
+pub fn parse_bytes(input: [u8]) -> ParseBytes {
+    ParseBytes { pos: 0u64, end: input.len() }
+}
+
+/// Create a [[ParseBytes]] cursor over `input[start..end]`.
+@inline(always)
+pub fn parse_bytes_range(start: u64, end: u64) -> ParseBytes
+    requires start <= end
+{
+    ParseBytes { pos: start, end: end }
+}
+
+/// Advance the cursor and return the next raw undecoded [[RawPairSpan]] with zero allocations.
+@inline
+pub fn ParseBytes.next_raw(mut p: ParseBytes, input: [u8]) -> Option<RawPairSpan> {
+    if p.pos >= p.end || p.end > input.len() {
+        return .None
+    }
+    let cur: u64 = p.pos
+    let span: Option<RawPairSpan> = next_raw_span(input, mut cur, p.end)
+    p.pos = cur
+    span
+}
+
+/// Advance the cursor and decode the next `(key, value)` pair directly into caller
+/// scratch buffers `key_dst` and `val_dst` with **zero heap allocations**.
+@inline
+pub fn ParseBytes.next_into(
+    mut p: ParseBytes,
+    input: [u8],
+    mut key_dst: [u8],
+    mut val_dst: [u8],
+) -> Option<DecodedLengths> fails { FormError } {
+    let sp: RawPairSpan = p.next_raw(input) ?? return .None
+    let klen: u64 = decode_lossy_into(input[sp.key_start..sp.key_end], mut key_dst)?
+    let vlen: u64 = decode_lossy_into(input[sp.val_start..sp.val_end], mut val_dst)?
+    .Some(DecodedLengths { key_len: klen, value_len: vlen })
+}
+
+/// Advance the cursor and decode the next `(key, value)` pair into an owned [[Pair]].
+pub fn ParseBytes.next_owned(mut p: ParseBytes, input: [u8]) -> Option<Pair> {
+    let sp: RawPairSpan = p.next_raw(input) ?? return .None
+    .Some(Pair {
+        key: decode_str_lossy(input[sp.key_start..sp.key_end]),
+        value: decode_str_lossy(input[sp.val_start..sp.val_end]),
+    })
+}
+
+/// Free-function alias for [[ParseBytes.next_into]]: decodes the next pair from
+/// `input` into `key_dst` and `val_dst` with zero heap allocations.
+@inline(always)
+pub fn parse_next_into(
+    mut cursor: ParseBytes,
+    input: [u8],
+    mut key_dst: [u8],
+    mut val_dst: [u8],
+) -> Option<DecodedLengths> fails { FormError } {
+    cursor.next_into(input, mut key_dst, mut val_dst)?
+}
+
+/// Zero-allocation callback parser: decodes every `(key, value)` pair in `input`
+/// into reusable `key_dst` / `val_dst` scratch buffers and invokes `visit(key, val)`.
+pub fn parse_into(
+    input: [u8],
+    mut key_dst: [u8],
+    mut val_dst: [u8],
+    visit: ([u8], [u8]) -> () fails E,
+) fails { FormError, E } {
+    let cur: ParseBytes = parse_bytes(input)
+    while cur.next_into(input, mut key_dst, mut val_dst)? is .Some(lens) {
+        visit(key_dst[0u64..lens.key_len], val_dst[0u64..lens.value_len])?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `Parse` & `ParseIntoOwned` — Upstream `form_urlencoded::parse(&[u8])` Parity
+// ---------------------------------------------------------------------------
+
+/// Iterator returned by [[parse]] over an `application/x-www-form-urlencoded` byte slice,
+/// matching `form_urlencoded::Parse`.
+@derive(Copy)
+pub struct Parse {
+    priv input: [u8],
+    priv pos: u64,
+}
+
+/// Parse an `application/x-www-form-urlencoded` byte slice into a [[Parse]] iterator.
+@inline(always)
+pub fn parse(input: [u8]) -> Parse from { input } {
+    Parse { input: input, pos: 0u64 }
+}
+
+/// Advance the iterator and return the next raw undecoded [[RawPairSpan]].
+@inline
+pub fn Parse.next_raw(mut p: Parse) -> Option<RawPairSpan> {
+    let cur: u64 = p.pos
+    let span: Option<RawPairSpan> = next_raw_span(p.input, mut cur, p.input.len())
+    p.pos = cur
+    span
+}
+
+/// Advance the iterator and decode the next pair into caller scratch buffers
+/// with zero heap allocations.
+@inline
+pub fn Parse.next_into(mut p: Parse, mut key_dst: [u8], mut val_dst: [u8]) -> Option<DecodedLengths> fails { FormError } {
+    let sp: RawPairSpan = p.next_raw() ?? return .None
+    let klen: u64 = decode_lossy_into(p.input[sp.key_start..sp.key_end], mut key_dst)?
+    let vlen: u64 = decode_lossy_into(p.input[sp.val_start..sp.val_end], mut val_dst)?
+    .Some(DecodedLengths { key_len: klen, value_len: vlen })
+}
+
+/// Advance the iterator and return the next decoded `(key, value)` [[Pair]].
+pub fn Parse.next(mut p: Parse) -> Option<Pair> {
+    let sp: RawPairSpan = p.next_raw() ?? return .None
+    .Some(Pair {
+        key: decode_str_lossy(p.input[sp.key_start..sp.key_end]),
+        value: decode_str_lossy(p.input[sp.val_start..sp.val_end]),
+    })
+}
+
+/// Convert into [[ParseIntoOwned]] (matching `form_urlencoded::Parse::into_owned`).
+@inline(always)
+pub fn Parse.into_owned(move p: Parse) -> ParseIntoOwned from { p } {
+    ParseIntoOwned { inner: p }
+}
+
+/// Collect all remaining `(key, value)` pairs into a `Vec<Pair>`.
+pub fn Parse.collect(mut p: Parse) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    while p.next() is .Some(pair) {
+        out.push(move pair)
+    }
+    out
+}
+
+/// Owned-pair iterator wrapper returned by [[Parse.into_owned]].
+@derive(Copy)
+pub struct ParseIntoOwned {
+    priv inner: Parse,
+}
+
+/// Advance and return the next owned [[Pair]].
+@inline(always)
+pub fn ParseIntoOwned.next(mut p: ParseIntoOwned) -> Option<Pair> {
+    p.inner.next()
+}
+
+/// Collect all remaining pairs into a `Vec<Pair>`.
+pub fn ParseIntoOwned.collect(mut p: ParseIntoOwned) -> Vec<Pair> {
+    p.inner.collect()
+}
+
+// ---------------------------------------------------------------------------
+// `ParseStr` — Zero-Allocation Borrowed Fast Path (`PairView` / `CowStr`)
+// ---------------------------------------------------------------------------
+
+/// Iterator returned by [[parse_str]] yielding [[PairView]] with zero-copy
+/// `.Borrowed(view str)` slices whenever a key or value contains no `+` or `%`.
+@derive(Copy)
+pub struct ParseStr {
+    priv input: view str,
+    priv pos: u64,
+}
+
+/// Parse a valid UTF-8 `application/x-www-form-urlencoded` string into a
+/// zero-copy-capable [[ParseStr]] iterator.
+@inline(always)
+pub fn parse_str(input: str) -> ParseStr from { input } {
+    ParseStr { input: input, pos: 0u64 }
+}
+
+/// Advance the iterator and return the next raw undecoded [[RawPairSpan]].
+@inline
+pub fn ParseStr.next_raw(mut p: ParseStr) -> Option<RawPairSpan> {
+    let bs: [u8] = p.input
+    let cur: u64 = p.pos
+    let span: Option<RawPairSpan> = next_raw_span(bs, mut cur, bs.len())
+    p.pos = cur
+    span
+}
+
+/// Advance the iterator and yield the next [[PairView]], borrowing `key` and/or
+/// `value` directly from `input` with zero allocation whenever untouched.
+pub fn ParseStr.next(mut p: ParseStr) -> Option<PairView> from { p } {
+    let src: view str = p.input
+    let bs: [u8] = src
+    let cur: u64 = p.pos
+    let sp: RawPairSpan = next_raw_span(bs, mut cur, bs.len()) ?? return .None
+    p.pos = cur
+    let k: CowStr = if std.bytes.find_byte2(bs, sp.key_start, sp.key_end, 0x25u8, 0x2Bu8) >= sp.key_end {
+        .Borrowed(src[sp.key_start..sp.key_end])
+    } else {
+        .Owned(decode_str_lossy(bs[sp.key_start..sp.key_end]))
+    }
+    let v: CowStr = if std.bytes.find_byte2(bs, sp.val_start, sp.val_end, 0x25u8, 0x2Bu8) >= sp.val_end {
+        .Borrowed(src[sp.val_start..sp.val_end])
+    } else {
+        .Owned(decode_str_lossy(bs[sp.val_start..sp.val_end]))
+    }
+    .Some(PairView { key: move k, value: move v })
+}
+
+/// Advance the iterator and decode the next pair directly into caller scratch
+/// buffers with zero heap allocations.
+@inline
+pub fn ParseStr.next_into(mut p: ParseStr, mut key_dst: [u8], mut val_dst: [u8]) -> Option<DecodedLengths> fails { FormError } {
+    let sp: RawPairSpan = p.next_raw() ?? return .None
+    let bs: [u8] = p.input
+    let klen: u64 = decode_lossy_into(bs[sp.key_start..sp.key_end], mut key_dst)?
+    let vlen: u64 = decode_lossy_into(bs[sp.val_start..sp.val_end], mut val_dst)?
+    .Some(DecodedLengths { key_len: klen, value_len: vlen })
+}
+
+/// Collect all remaining pairs as owned [[Pair]] values.
+pub fn ParseStr.collect_owned(mut p: ParseStr) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    while p.next() is .Some(pv) {
+        out.push(pv.into_owned())
+    }
+    out
+}
