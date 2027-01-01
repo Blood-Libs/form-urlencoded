@@ -1,0 +1,26 @@
+# form-urlencoded (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-dep WHATWG application/x-www-form-urlencoded & percent-encoding codec: u8x32 nibble-LUT SIMD, zero-alloc in-place UTF-8 lossy fixer, @budget(max_heap_allocs: 0) & form_urlencoded 1.2.3 parity
+
+- Version: v0.1.0
+- Package name: form_urlencoded
+- Install: `blood pkg add github:Blood-Libs/form-urlencoded@v0.1.0 --name form_urlencoded`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Web, HTTP & Email
+- Repository: https://github.com/Blood-Libs/form-urlencoded
+- Docs: https://blood-libs.github.io/form-urlencoded/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 1.112 ms vs Rust 2.114 ms (1.90x Rust/Blood)
+- WASM32: Blood 1.296 ms vs Rust 2.809 ms
+- Native ELF: Blood 161.6 KiB vs Rust 304.5 KiB (-47%)
+- Peak RSS: Blood 2140 KiB vs Rust 2564 KiB (-17%)
+
+## Modules (5 source files, 3438 LOC, 32 pub fn)
+- `decode.blood` (845 LOC, 13 pub fn, 4 pub types)
+- `encode.blood` (622 LOC, 6 pub fn, 4 pub types)
+- `percent.blood` (486 LOC, 10 pub fn, 10 pub types)
+- `tables.blood` (291 LOC, 3 pub fn, 3 pub types)
+- `types.blood` (213 LOC, 0 pub fn, 6 pub types)
